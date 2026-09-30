@@ -286,6 +286,41 @@ class KanbanKernelTest(unittest.TestCase):
             self.run_cli("evidence", "show", "evidence-query-proof", "--json")
         self.assertEqual(json.loads(output.getvalue())["content_hash"], digest)
 
+    def test_batch_review_plan_and_evidence_are_atomic(self):
+        self.make_task("batch-task")
+        review_manifest = Path(self.tempdir.name) / "review-plan.json"
+        review_manifest.write_text(json.dumps([
+            {"id": "api-contract", "type": "assurance", "criterion": "API matches design", "role": "software-architecture"},
+            {"id": "security-boundary", "type": "control", "criterion": "Unauthorized access is rejected", "role": "security-privacy-compliance"},
+        ]))
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            self.run_cli("review", "plan", "apply", "batch-task", "--manifest", str(review_manifest))
+        summary = json.loads(output.getvalue())
+        self.assertEqual(summary["inserted"], 2)
+        self.assertEqual(self.row("SELECT COUNT(*) FROM task_checks WHERE task_id='batch-task' AND id IN ('api-contract', 'security-boundary')")[0], 2)
+
+        evidence_manifest = Path(self.tempdir.name) / "evidence.json"
+        evidence_manifest.write_text(json.dumps([
+            {"id": "api-proof", "artifact": "API tests", "check_id": "api-contract", "result": "pass", "probe": "pytest tests/api"},
+            {"id": "security-proof", "artifact": "Security tests", "check_id": "security-boundary", "result": "pass", "probe": "pytest tests/security"},
+        ]))
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            self.run_cli("evidence", "batch", "batch-task", "--manifest", str(evidence_manifest), "--revision", "HEAD", "--producer", "worker-1")
+        evidence_summary = json.loads(output.getvalue())
+        self.assertEqual(evidence_summary["inserted"], 2)
+        self.assertEqual(self.row("SELECT COUNT(*) FROM evidence WHERE task_id='batch-task'")[0], 2)
+
+        invalid_manifest = Path(self.tempdir.name) / "invalid-evidence.json"
+        invalid_manifest.write_text(json.dumps([
+            {"id": "valid-first", "artifact": "one", "result": "pass"},
+            {"id": "invalid-second", "artifact": "two", "result": "pass", "check_id": "missing-check"},
+        ]))
+        with self.assertRaises(SystemExit):
+            self.run_cli("evidence", "batch", "batch-task", "--manifest", str(invalid_manifest), "--producer", "worker-1")
+        self.assertEqual(self.row("SELECT COUNT(*) FROM evidence WHERE task_id='batch-task'")[0], 2)
+
     def test_research_references_can_be_listed_and_repaired(self):
         self.run_cli("reference", "add", "source-1", "https://example.test/source", "--title", "Source", "--summary", "incomplete")
         output = io.StringIO()

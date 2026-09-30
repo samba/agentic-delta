@@ -134,6 +134,7 @@ task demand set <task-id> \
 ## Review and evidence
 
 ```bash
+review plan apply <task-id> --manifest <review-plan.json>
 review check add <check-id> <task-id> assurance|control <criterion> \
   [--role <specialist-role-id>] [--optional]
 review check record <check-id> <task-id> passed|failed|not_applicable \
@@ -145,6 +146,8 @@ evidence add <evidence-id> <task-id> <artifact> \
   --result <result> --producer <identity> [--check-id <check-id>] \
   [--revision <revision>] [--probe <probe>] [--location <location>] \
   [--content-hash <sha256>]
+evidence batch <task-id> --manifest <evidence.json> \
+  --producer <identity> [--revision <revision>]
 evidence list <task-id> [--check-id <check-id>] [--criterion <criterion>] \
   [--revision <revision>] [--producer <identity>] [--result <result>] \
   [--artifact <artifact>] [--json]
@@ -157,6 +160,22 @@ filter returns an empty result. When `--revision` is supplied, it must resolve
 to a Git commit in the current repository. When `--location` is supplied, it
 must identify a file; `--content-hash` requires that location and must match
 its SHA-256 digest.
+
+`review plan apply` validates and applies all assurance/control requirements in
+one transaction. It merges the manifest with existing checks, preserves
+completed results, and automatically enlists active specialist assurance
+checks. It does not remove existing requirements.
+
+`evidence batch` validates the entire evidence manifest before inserting any
+record, applies common producer/revision context, validates task/check
+bindings, and returns a deterministic inserted-count summary. A failed entry
+rolls back the complete batch.
+
+Review-plan entries use `id`, `type` (`assurance` or `control`), `criterion`,
+and optional `role`, `required`, or `optional` fields. Evidence entries use
+`id`, `artifact`, `result`, and optional `check_id`, `probe`, `revision`,
+`producer`, `location`, and `content_hash` fields. Common `--producer` and
+`--revision` values apply when an entry omits them.
 
 When a task enters a state whose policy requires assurance, every active
 specialist role is enlisted in a required assurance check. The database

@@ -75,6 +75,19 @@ def json_list(value: str, label: str) -> list[Any]:
     return parsed
 
 
+def manifest_list(path: str, label: str) -> list[dict[str, Any]]:
+    manifest_path = Path(path)
+    if not manifest_path.is_file():
+        fail(f"{label} manifest is not a file: {path}")
+    try:
+        parsed = json.loads(manifest_path.read_text())
+    except (OSError, json.JSONDecodeError) as exc:
+        fail(f"{label} manifest is not valid JSON: {exc}")
+    if not isinstance(parsed, list) or not all(isinstance(item, dict) for item in parsed):
+        fail(f"{label} manifest must be a JSON list of objects")
+    return parsed
+
+
 def connect(db: Path) -> sqlite3.Connection:
     db.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(db, timeout=30.0)
@@ -907,6 +920,59 @@ def task_demand_set(conn: sqlite3.Connection, args: argparse.Namespace) -> None:
         })
 
 
+def review_plan_apply(conn: sqlite3.Connection, args: argparse.Namespace) -> None:
+    require_task(conn, args.task_id)
+    manifest = manifest_list(args.manifest, "Review plan")
+    if not manifest:
+        fail("Review plan manifest cannot be empty")
+    normalized = []
+    seen_ids = set()
+    for item in manifest:
+        check_id = str(item.get("id", "")).strip()
+        check_type = str(item.get("type", item.get("check_type", ""))).strip()
+        criterion = str(item.get("criterion", "")).strip()
+        role = item.get("role", item.get("specialist_role_id"))
+        role = str(role).strip() if role is not None else None
+        if not check_id or not re.fullmatch(r"[a-z0-9][a-z0-9-]*", check_id):
+            fail(f"Review plan check ID is invalid: {check_id or '<empty>'}")
+        if check_id in seen_ids:
+            fail(f"Review plan contains duplicate check ID: {check_id}")
+        seen_ids.add(check_id)
+        if check_type not in CHECK_TYPES or not criterion:
+            fail(f"Review plan entry {check_id} requires a valid type and criterion")
+        if role and conn.execute("SELECT 1 FROM specialist_roles WHERE id=? AND active=1", (role,)).fetchone() is None:
+            fail(f"Review plan specialist role is unknown or inactive: {role}")
+        required = bool(item.get("required", not bool(item.get("optional", False))))
+        normalized.append((check_id, check_type, criterion, role, int(required)))
+    timestamp = now()
+    inserted = updated = unchanged = 0
+    with transaction(conn):
+        ensure_assurance_checks(conn, args.task_id)
+        for check_id, check_type, criterion, role, required in normalized:
+            existing = conn.execute("SELECT * FROM task_checks WHERE id=?", (check_id,)).fetchone()
+            if existing is not None:
+                if existing["task_id"] != args.task_id:
+                    fail(f"Review plan check ID belongs to another task: {check_id}")
+                if any(existing[key] != value for key, value in (
+                    ("check_type", check_type), ("criterion", criterion),
+                    ("specialist_role_id", role),
+                )) and existing["status"] != "pending":
+                    fail(f"Cannot change completed review check: {check_id}")
+                conn.execute("UPDATE task_checks SET required=?, updated_at=? WHERE id=?", (required, timestamp, check_id))
+                if existing["required"] == required and all(existing[key] == value for key, value in (("check_type", check_type), ("criterion", criterion), ("specialist_role_id", role))):
+                    unchanged += 1
+                else:
+                    updated += 1
+            else:
+                conn.execute(
+                    """INSERT INTO task_checks(id, task_id, check_type, criterion, specialist_role_id, required, created_at, updated_at)
+                       VALUES(?, ?, ?, ?, ?, ?, ?, ?)""",
+                    (check_id, args.task_id, check_type, criterion, role, required, timestamp, timestamp),
+                )
+                inserted += 1
+    print(json.dumps({"task_id": args.task_id, "inserted": inserted, "updated": updated, "unchanged": unchanged, "total": len(normalized)}, sort_keys=True))
+
+
 def check_add(conn: sqlite3.Connection, args: argparse.Namespace) -> None:
     require_task(conn, args.task_id)
     if args.check_type not in CHECK_TYPES:
@@ -966,35 +1032,41 @@ def check_record(conn: sqlite3.Connection, args: argparse.Namespace) -> None:
         record_event(conn, args.task_id, "check_recorded", f"Recorded {args.status} for {args.check_id}", reviewer_worker_id, {"check_id": args.check_id, "status": args.status, "reviewer_role_id": reviewer_role_id})
 
 
-def evidence_add(conn: sqlite3.Connection, args: argparse.Namespace) -> None:
-    require_task(conn, args.task_id)
-    if args.check_id and conn.execute(
-        "SELECT 1 FROM task_checks WHERE id=? AND task_id=?", (args.check_id, args.task_id)
+def validate_evidence_fields(conn: sqlite3.Connection, task_id: str, check_id: str | None,
+                             revision: str | None, location: str | None,
+                             content_hash: str | None) -> None:
+    require_task(conn, task_id)
+    if check_id and conn.execute(
+        "SELECT 1 FROM task_checks WHERE id=? AND task_id=?", (check_id, task_id)
     ).fetchone() is None:
-        fail(f"Unknown check {args.check_id} for task {args.task_id}")
-    if args.revision:
+        fail(f"Unknown check {check_id} for task {task_id}")
+    if revision:
         try:
             verified = subprocess.run(
-                ["git", "rev-parse", "--verify", f"{args.revision}^{{commit}}"],
+                ["git", "rev-parse", "--verify", f"{revision}^{{commit}}"],
                 cwd=ROOT, capture_output=True, text=True, check=False, timeout=5,
             )
         except (OSError, subprocess.TimeoutExpired) as exc:
-            fail(f"Unable to verify revision {args.revision}: {exc}")
+            fail(f"Unable to verify revision {revision}: {exc}")
         if verified.returncode != 0:
-            fail(f"Evidence revision is not a Git commit: {args.revision}")
+            fail(f"Evidence revision is not a Git commit: {revision}")
     artifact_path = None
-    if args.location:
-        artifact_path = (ROOT / args.location).resolve() if not Path(args.location).is_absolute() else Path(args.location).resolve()
+    if location:
+        artifact_path = (ROOT / location).resolve() if not Path(location).is_absolute() else Path(location).resolve()
         if not artifact_path.is_file():
-            fail(f"Evidence artifact location is not a file: {args.location}")
-    if args.content_hash:
+            fail(f"Evidence artifact location is not a file: {location}")
+    if content_hash:
         if artifact_path is None:
             fail("Evidence content hash requires --location")
-        if not re.fullmatch(r"[0-9a-fA-F]{64}", args.content_hash):
+        if not re.fullmatch(r"[0-9a-fA-F]{64}", content_hash):
             fail("Evidence content hash must be a SHA-256 hex digest")
         observed_hash = hashlib.sha256(artifact_path.read_bytes()).hexdigest()
-        if observed_hash.lower() != args.content_hash.lower():
-            fail(f"Evidence content hash does not match {args.location}")
+        if observed_hash.lower() != content_hash.lower():
+            fail(f"Evidence content hash does not match {location}")
+
+
+def evidence_add(conn: sqlite3.Connection, args: argparse.Namespace) -> None:
+    validate_evidence_fields(conn, args.task_id, args.check_id, args.revision, args.location, args.content_hash)
     with transaction(conn):
         conn.execute(
             """INSERT INTO evidence(id, task_id, check_id, artifact, revision, probe, result,
@@ -1002,6 +1074,43 @@ def evidence_add(conn: sqlite3.Connection, args: argparse.Namespace) -> None:
             (args.evidence_id, args.task_id, args.check_id, args.artifact, args.revision, args.probe,
              args.result, args.producer, args.location, args.content_hash, now()),
         )
+
+
+def evidence_batch(conn: sqlite3.Connection, args: argparse.Namespace) -> None:
+    require_task(conn, args.task_id)
+    manifest = manifest_list(args.manifest, "Evidence")
+    if not manifest:
+        fail("Evidence manifest cannot be empty")
+    entries = []
+    seen_ids = set()
+    for item in manifest:
+        evidence_id = str(item.get("id", "")).strip()
+        artifact = str(item.get("artifact", "")).strip()
+        result = str(item.get("result", "")).strip()
+        producer = str(item.get("producer", args.producer)).strip()
+        check_id = item.get("check_id")
+        revision = item.get("revision", args.revision)
+        probe = item.get("probe")
+        location = item.get("location")
+        content_hash = item.get("content_hash")
+        if not evidence_id or evidence_id in seen_ids:
+            fail(f"Evidence manifest contains invalid or duplicate ID: {evidence_id or '<empty>'}")
+        if not artifact or not result or not producer:
+            fail(f"Evidence manifest entry {evidence_id} requires artifact, result, and producer")
+        if conn.execute("SELECT 1 FROM evidence WHERE id=?", (evidence_id,)).fetchone() is not None:
+            fail(f"Evidence already exists: {evidence_id}")
+        seen_ids.add(evidence_id)
+        validate_evidence_fields(conn, args.task_id, check_id, revision, location, content_hash)
+        entries.append((evidence_id, artifact, check_id, revision, probe, result, producer, location, content_hash))
+    timestamp = now()
+    with transaction(conn):
+        for entry in entries:
+            conn.execute(
+                """INSERT INTO evidence(id, task_id, check_id, artifact, revision, probe, result,
+                   producer, location, content_hash, created_at) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (entry[0], args.task_id, entry[2], entry[1], entry[3], entry[4], entry[5], entry[6], entry[7], entry[8], timestamp),
+            )
+    print(json.dumps({"task_id": args.task_id, "inserted": len(entries), "revision": args.revision, "producer": args.producer}, sort_keys=True))
 
 
 def _evidence_rows(conn: sqlite3.Connection, args: argparse.Namespace) -> list[dict[str, Any]]:
@@ -1428,8 +1537,8 @@ def build_parser() -> argparse.ArgumentParser:
     p = task.add_parser("dependency"); dep = p.add_subparsers(dest="dependency_command", required=True); q = dep.add_parser("add"); q.add_argument("task_id"); q.add_argument("dependency_id"); q = dep.add_parser("remove"); q.add_argument("task_id"); q.add_argument("dependency_id")
     p = task.add_parser("demand"); demand = p.add_subparsers(dest="demand_command", required=True); q = demand.add_parser("set"); q.add_argument("task_id"); q.add_argument("--parallelism", choices=("serial", "partitionable", "fan-out"), required=True); q.add_argument("--min-workers", type=int, required=True); q.add_argument("--target-workers", type=int, required=True); q.add_argument("--max-workers", type=int, required=True); q.add_argument("--work-units", default="[]"); q.add_argument("--reuse-policy", required=True); q.add_argument("--isolation", required=True); q.add_argument("--aggregation", required=True)
 
-    p_review = sub.add_parser("review"); review = p_review.add_subparsers(dest="review_command", required=True); p = review.add_parser("check"); checks = p.add_subparsers(dest="check_command", required=True); q = checks.add_parser("add"); q.add_argument("check_id"); q.add_argument("task_id"); q.add_argument("check_type", choices=CHECK_TYPES); q.add_argument("criterion"); q.add_argument("--role"); q.add_argument("--optional", action="store_true"); q = checks.add_parser("record"); q.add_argument("check_id"); q.add_argument("task_id"); q.add_argument("status", choices=("passed", "failed", "not_applicable")); q.add_argument("--reviewer"); q.add_argument("--reviewer-role"); q.add_argument("--reviewer-worker-id"); q.add_argument("--finding"); q.add_argument("--rationale"); q = checks.add_parser("list"); q.add_argument("task_id")
-    p = sub.add_parser("evidence"); ev = p.add_subparsers(dest="evidence_command", required=True); q = ev.add_parser("add"); q.add_argument("evidence_id"); q.add_argument("task_id"); q.add_argument("artifact"); q.add_argument("--check-id"); q.add_argument("--revision"); q.add_argument("--probe"); q.add_argument("--result", required=True); q.add_argument("--producer", required=True); q.add_argument("--location"); q.add_argument("--content-hash"); q = ev.add_parser("list"); q.add_argument("task_id"); q.add_argument("--check-id"); q.add_argument("--criterion"); q.add_argument("--revision"); q.add_argument("--producer"); q.add_argument("--result"); q.add_argument("--artifact"); q.add_argument("--json", action="store_true", dest="as_json"); q = ev.add_parser("show"); q.add_argument("evidence_id"); q.add_argument("--json", action="store_true", dest="as_json")
+    p_review = sub.add_parser("review"); review = p_review.add_subparsers(dest="review_command", required=True); p = review.add_parser("plan"); plan = p.add_subparsers(dest="plan_command", required=True); q = plan.add_parser("apply"); q.add_argument("task_id"); q.add_argument("--manifest", required=True); p = review.add_parser("check"); checks = p.add_subparsers(dest="check_command", required=True); q = checks.add_parser("add"); q.add_argument("check_id"); q.add_argument("task_id"); q.add_argument("check_type", choices=CHECK_TYPES); q.add_argument("criterion"); q.add_argument("--role"); q.add_argument("--optional", action="store_true"); q = checks.add_parser("record"); q.add_argument("check_id"); q.add_argument("task_id"); q.add_argument("status", choices=("passed", "failed", "not_applicable")); q.add_argument("--reviewer"); q.add_argument("--reviewer-role"); q.add_argument("--reviewer-worker-id"); q.add_argument("--finding"); q.add_argument("--rationale"); q = checks.add_parser("list"); q.add_argument("task_id")
+    p = sub.add_parser("evidence"); ev = p.add_subparsers(dest="evidence_command", required=True); q = ev.add_parser("add"); q.add_argument("evidence_id"); q.add_argument("task_id"); q.add_argument("artifact"); q.add_argument("--check-id"); q.add_argument("--revision"); q.add_argument("--probe"); q.add_argument("--result", required=True); q.add_argument("--producer", required=True); q.add_argument("--location"); q.add_argument("--content-hash"); q = ev.add_parser("batch"); q.add_argument("task_id"); q.add_argument("--manifest", required=True); q.add_argument("--revision"); q.add_argument("--producer", required=True); q = ev.add_parser("list"); q.add_argument("task_id"); q.add_argument("--check-id"); q.add_argument("--criterion"); q.add_argument("--revision"); q.add_argument("--producer"); q.add_argument("--result"); q.add_argument("--artifact"); q.add_argument("--json", action="store_true", dest="as_json"); q = ev.add_parser("show"); q.add_argument("evidence_id"); q.add_argument("--json", action="store_true", dest="as_json")
 
     p_role = sub.add_parser("specialist"); role = p_role.add_subparsers(dest="specialist_command", required=True); q = role.add_parser("add"); q.add_argument("role_id"); q.add_argument("name"); q.add_argument("purpose"); q.add_argument("description"); q = role.add_parser("activate"); q.add_argument("role_id"); q = role.add_parser("deactivate"); q.add_argument("role_id"); role.add_parser("list")
     p_guidance = sub.add_parser("guidance"); guidance = p_guidance.add_subparsers(dest="guidance_command", required=True); q = guidance.add_parser("add"); q.add_argument("guidance_id"); q.add_argument("statement"); q.add_argument("--version", type=int, default=1); q.add_argument("--type", dest="guidance_type", default="principle"); q.add_argument("--outcome"); q.add_argument("--rationale"); q.add_argument("--verification"); q.add_argument("--authority"); q.add_argument("--status", choices=("draft", "active", "retired"), default="active"); q = guidance.add_parser("reference"); q.add_argument("guidance_id"); q.add_argument("reference_id"); q.add_argument("--version", type=int, default=1); q.add_argument("--relationship", default="supports")
@@ -1477,7 +1586,8 @@ def dispatch(args: argparse.Namespace, conn: sqlite3.Connection) -> int:
         else: task_demand_set(conn, args)
         return 0
     if args.command == "review":
-        if args.check_command == "add": check_add(conn, args)
+        if args.review_command == "plan": review_plan_apply(conn, args)
+        elif args.check_command == "add": check_add(conn, args)
         elif args.check_command == "record": check_record(conn, args)
         else:
             for row in conn.execute("SELECT id, check_type, criterion, specialist_role_id, status, reviewer, reviewer_role_id, reviewer_worker_id FROM task_checks WHERE task_id=? ORDER BY id", (args.task_id,)):
@@ -1485,6 +1595,7 @@ def dispatch(args: argparse.Namespace, conn: sqlite3.Connection) -> int:
         return 0
     if args.command == "evidence":
         if args.evidence_command == "add": evidence_add(conn, args)
+        elif args.evidence_command == "batch": evidence_batch(conn, args)
         elif args.evidence_command == "show": evidence_show(conn, args)
         else: evidence_list(conn, args)
         return 0
