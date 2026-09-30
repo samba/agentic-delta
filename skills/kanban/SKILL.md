@@ -132,7 +132,12 @@ before refining implementation work into `Ready`.
 9. Re-evaluate the queues after every completion, review result, rework, or
    capacity release; continue until no pullable work remains.
 
-The supervisor periodically walks the board using `status --json`. The walk
+The supervisor periodically walks the board using `status --json`, but every
+walk first probes the live supervisor and registered workers through the runtime
+adapter. Kanban state alone cannot establish runtime liveness. A dead or
+unresolved worker must not be counted as active, and a completed supervisor
+with nonterminal work must trigger rollover before the walk returns.
+The walk
 focuses on the active work path—Ready, Active, and Review or their configured
 state-policy equivalents—and excludes Backlog and terminal states. It exposes
 occupancy, WIP limit, fullness, and overage for each walked state. Resolve

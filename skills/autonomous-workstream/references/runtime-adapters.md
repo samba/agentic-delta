@@ -24,6 +24,8 @@ An adapter should provide the closest available equivalent of:
 ```text
 start_supervisor(objective, environment) -> supervisor_id
 status_supervisor(supervisor_id) -> live/dead, next_wake, failure
+replace_supervisor(previous_supervisor_id, handoff) -> supervisor_id
+probe_runtime(supervisor_id, worker_ids) -> supervisor, workers, observed_at
 submit_worker(supervisor_id, task, briefing, environment) -> worker_id
 acknowledge_worker(worker_id, task, lease) -> acknowledgement
 status_worker(worker_id) -> state, progress, outputs, failure
@@ -46,6 +48,8 @@ The adapter must expose or document:
 - cancellation and cleanup semantics;
 - artifact, commit, branch, or pull-request handoff;
 - status and failure states;
+- supervisor lifecycle state (`live`, `checkpointed`, or `terminal`);
+- a liveness probe for the supervisor and registered workers;
 - whether background processes survive only the current job.
 
 For implementation or revision-bound review work, the supervisor must provision
@@ -66,6 +70,12 @@ capability preflight has succeeded.
 
 If the adapter cannot verify a live supervisor identity, autonomous continuation
 is unavailable. Run the loop in the foreground and report that fact explicitly.
+
+`work status` and `walk the board` must call the adapter's liveness probe before
+reporting runtime counts or scheduling decisions. The probe must bind each
+response to the requested supervisor or worker identity and include an
+observation time. Cached status, a prior acknowledgement, a Kanban claim, or a
+submission ID is not a substitute for the current probe.
 
 ## Dispatch sequence
 
@@ -98,6 +108,14 @@ is unavailable. Run the loop in the foreground and report that fact explicitly.
 10. On success, failure, cancellation, or timeout, close and release the worker
    session before admitting a replacement, then renew or release Kanban
    capacity according to the live recovery protocol.
+
+When a supervisor runtime ends while nonterminal work remains, the adapter must
+either provide `replace_supervisor` (or an equivalent start-and-handoff
+operation) or report that replacement cannot be verified. The coordinator must
+not return a completion response after a bounded supervisor run. It must first
+pass the handoff to a live replacement, or continue in the foreground when the
+current runtime allows. A supervisor is terminal only after the coordinator's
+final board pass confirms that all in-scope work is terminal.
 
 Do not dispatch the same claim to multiple runtime jobs unless the task’s
 worker-demand contract explicitly defines independent work units. A runtime

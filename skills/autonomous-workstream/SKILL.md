@@ -147,6 +147,54 @@ supervision cannot be verified, report that the completion mandate cannot
 continue beyond the foreground runtime rather than claiming autonomous
 completion.
 
+### Supervisor rollover
+
+A supervisor runtime ending is a checkpoint, not completion. In completion
+mode, classify each supervisor runtime as one of:
+
+- `live`: actively monitoring and scheduling;
+- `checkpointed`: ended while nonterminal work remains and a replacement
+  handoff is ready; or
+- `terminal`: every in-scope task is in a configured terminal state.
+
+When a supervisor reaches `checkpointed`, inventory the board and start or
+resume exactly one replacement supervisor before returning control to the user.
+The replacement inherits the same logical workstream identity and a compact
+handoff containing the objective, scope, board counts, completed transitions,
+active worker bindings, blockers, suppressed lanes, last meaningful progress,
+and next action. A bounded worker batch, context limit, timeout, or clean
+runtime exit never satisfies `run to completion` while nonterminal work remains.
+
+The replacement must acknowledge that it is live and report its next wake or
+dispatch before the foreground response claims continuation. If replacement
+cannot be verified, continue the scheduling loop in the foreground when the
+current runtime permits; otherwise report the precise loss of autonomous
+continuation and the remaining work. Never report a resumable handoff as if it
+were active background execution.
+
+### Liveness-probed status and board walks
+
+`work status` and `walk the board` are runtime reconciliation operations, not
+cached Kanban reads. Every invocation and every recurrent loop iteration must
+probe the supervisor and every registered worker through the runtime adapter
+before reporting counts, active work, queue pressure, or background
+continuation, and must include the probe result in the report.
+
+The coordinator must count a supervisor or worker as active only when the probe
+confirms its identity and current liveness. A missing, stale, dead, or
+contradictory response is reported as unresolved and triggers same-pass
+recovery: fence or release the affected worker, recover its task, or initiate
+supervisor replacement. A dead worker must not keep its task represented as
+actively progressing, and a completed supervisor must not be reported as live.
+
+The same pass must distinguish `live`, `awaiting_progress`, `dead`,
+`replacement_pending`, and `terminal` runtime states. If a supervisor is
+`checkpointed` while nonterminal work remains, `walk the board` must perform
+the rollover before scheduling new work or returning its result. If no live
+supervisor or worker can be verified, report the resulting foreground-only or
+unresolved mode explicitly rather than inferring liveness from Kanban events,
+claims, worker counts, or a prior submission ID.
+
 Before dispatching the first worker for an execution request, establish the
 supervisor lifetime. If background continuation is requested, submit and
 verify one detached supervisor job through the runtime adapter; retain its job
