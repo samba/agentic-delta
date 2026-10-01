@@ -19,7 +19,6 @@ intent status <id> <captured|researching|refining|planned|deferred|closed>
 ```
 
 `intent add` accepts an extensible type. A task may link to multiple intents.
-`goal capture` remains a concise capture alias for conversational workflows.
 
 ## Tasks
 
@@ -131,12 +130,15 @@ task demand set <task-id> \
   --isolation <boundary> --aggregation <rule>
 ```
 
+Prefer one outcome-sized task with internal work units over a queue of tiny
+tasks for each file, table, fixture, or implementation operation. Work units
+must remain bounded and may be serial, partitionable, or fan-out only when the
+task declares that demand explicitly.
+
 ## Review and evidence
 
 ```bash
 review plan apply <task-id> --manifest <review-plan.json>
-review check add <check-id> <task-id> assurance|control <criterion> \
-  [--role <specialist-role-id>] [--optional]
 review check record <check-id> <task-id> passed|failed|not_applicable \
   --reviewer-role <specialist-role-id> --reviewer-worker-id <worker> \
   [--finding <text>] [--rationale <text>]
@@ -161,25 +163,50 @@ to a Git commit in the current repository. When `--location` is supplied, it
 must identify a file; `--content-hash` requires that location and must match
 its SHA-256 digest.
 
-`review plan apply` validates and applies all assurance/control requirements in
-one transaction. It merges the manifest with existing checks, preserves
-completed results, and automatically enlists active specialist assurance
-checks. It does not remove existing requirements.
+`review plan apply` validates and applies one task-specific assurance plan in
+one transaction. The manifest is an object with `contributors` and
+`requirements` lists. Every active specialist must contribute an assessment;
+only applicable requirements become checks. Completed results are preserved,
+and the plan is passed to implementation as part of the task contract. It does
+not generate baseline or `not_applicable` checks for specialists that identify
+no applicable requirement.
+
+Checks are created only by applying the synthesized plan. Existing checks are
+preserved for historical tasks and review recovery; workers must not add
+out-of-plan checks manually.
+
+Minimal manifest shape (the contributor list must include every active role):
+
+```json
+{
+  "contributors": [
+    {"role": "software-architecture", "contribution": "Defined the boundary and contract risks."}
+  ],
+  "requirements": [
+    {"id": "contract-is-testable", "type": "assurance", "criterion": "The delivered behavior has an independent verification path.", "source_roles": ["software-architecture"]}
+  ]
+}
+```
+
+Add the remaining active specialist contributions before applying this example;
+the helper rejects incomplete manifests rather than silently omitting a role.
 
 `evidence batch` validates the entire evidence manifest before inserting any
 record, applies common producer/revision context, validates task/check
 bindings, and returns a deterministic inserted-count summary. A failed entry
 rolls back the complete batch.
 
-Review-plan entries use `id`, `type` (`assurance` or `control`), `criterion`,
-and optional `role`, `required`, or `optional` fields. Evidence entries use
+Review-plan contributors use `role` and `contribution`. Requirement entries
+use `id`, `type` (`assurance` or `control`), `criterion`, non-empty
+`source_roles`, and optional `required` or `optional` fields. Evidence entries use
 `id`, `artifact`, `result`, and optional `check_id`, `probe`, `revision`,
 `producer`, `location`, and `content_hash` fields. Common `--producer` and
 `--revision` values apply when an entry omits them.
 
 When a task enters a state whose policy requires assurance, every active
-specialist role is enlisted in a required assurance check. The database
-enforces state policy, reviewer independence, and terminal check/evidence
+specialist role must be represented in the persisted assurance plan, while
+only applicable plan requirements become required checks. The database
+enforces plan coverage, reviewer independence, and terminal check/evidence
 requirements.
 
 ## Specialists and guidance

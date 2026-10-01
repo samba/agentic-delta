@@ -72,10 +72,13 @@ and apply the equivalent contract to custom states.
 
 ## Assurance and control
 
-`specialist_roles` is the reusable role catalog. When a task enters a state
-whose policy requires assurance, the helper must enlist every active
-specialist role in a required assurance check. This is asserted by the
-database from state policy, not from the state name.
+`specialist_roles` is the reusable role catalog. Before a task enters a state
+whose policy requires assurance, a dedicated assurance-planning worker must
+review the task incrementally from every active specialist perspective and
+persist one task-specific assurance plan. Every active specialist must
+contribute an assessment, but only applicable requirements become checks; a
+specialist that identifies no applicable requirement contributes that judgment
+without creating a `not_applicable` check.
 
 One worker may perform multiple assurance and control checks for a task, but
 the implementation lane remains separate. Every required check must pass or be
@@ -116,7 +119,8 @@ before refining implementation work into `Ready`.
    when relevant references have been reviewed, an existing pattern has been
    selected or consciously extended, any applicable open-source library
    candidates have been evaluated, and scope, ownership, acceptance,
-   validation, dependencies, and specialist assurance checks are present.
+   validation, dependencies, bounded work units, and a specialist-generated
+   assurance plan are present.
    Every task brief must include the project's active guidance principles and
    tenets; workers evaluate them before beginning the task.
 5. Pull eligible work within state WIP and downstream capacity, executing the

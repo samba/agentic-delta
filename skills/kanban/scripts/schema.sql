@@ -1,10 +1,5 @@
 PRAGMA foreign_keys = ON;
 
-CREATE TABLE IF NOT EXISTS meta (
-    key TEXT PRIMARY KEY,
-    value TEXT NOT NULL
-);
-
 CREATE TABLE IF NOT EXISTS task_states (
     id TEXT PRIMARY KEY,
     name TEXT NOT NULL UNIQUE,
@@ -44,9 +39,6 @@ CREATE TABLE IF NOT EXISTS tasks (
     summary TEXT NOT NULL,
     owner TEXT NOT NULL DEFAULT 'unassigned',
     scope TEXT,
-    goal TEXT,
-    priority_rank INTEGER,
-    validation_status TEXT NOT NULL DEFAULT 'not_started',
     acceptance_json TEXT NOT NULL DEFAULT '[]',
     review_contract_json TEXT NOT NULL DEFAULT '{}',
     details_json TEXT NOT NULL DEFAULT '{}',
@@ -64,7 +56,6 @@ CREATE TABLE IF NOT EXISTS tasks (
 
 CREATE INDEX IF NOT EXISTS tasks_state_idx ON tasks(state_id);
 CREATE INDEX IF NOT EXISTS tasks_type_idx ON tasks(task_type);
-CREATE INDEX IF NOT EXISTS tasks_priority_idx ON tasks(priority_rank);
 
 CREATE TABLE IF NOT EXISTS task_intents (
     task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
@@ -138,6 +129,7 @@ CREATE TABLE IF NOT EXISTS task_checks (
     check_type TEXT NOT NULL CHECK (check_type IN ('assurance', 'control')),
     criterion TEXT NOT NULL,
     specialist_role_id TEXT REFERENCES specialist_roles(id) ON DELETE RESTRICT,
+    source_roles_json TEXT NOT NULL DEFAULT '[]',
     required INTEGER NOT NULL DEFAULT 1 CHECK (required IN (0, 1)),
     status TEXT NOT NULL DEFAULT 'pending'
         CHECK (status IN ('pending', 'passed', 'failed', 'not_applicable')),
@@ -248,7 +240,7 @@ BEGIN
     SELECT RAISE(ABORT, 'task state transition is not adjacent in the declared sequence');
 END;
 
-CREATE TRIGGER IF NOT EXISTS task_assurance_roster_guard
+CREATE TRIGGER IF NOT EXISTS task_assurance_plan_guard
 BEFORE UPDATE OF state_id ON tasks
 WHEN NEW.state_id IN (SELECT id FROM task_states WHERE assurance_on_entry = 1)
 BEGIN
@@ -256,13 +248,15 @@ BEGIN
         SELECT 1 FROM specialist_roles r
         WHERE r.active = 1
           AND NOT EXISTS (
-              SELECT 1 FROM task_checks c
-              WHERE c.task_id = NEW.id
-                AND c.check_type = 'assurance'
-                AND c.specialist_role_id = r.id
-                AND c.required = 1
+              SELECT 1 FROM json_each(
+                  COALESCE(json_extract(NEW.review_contract_json, '$.assurance_plan.contributors'), '[]')
+              ) contributor
+              WHERE json_extract(contributor.value, '$.role') = r.id
           )
-    ) THEN RAISE(ABORT, 'all active specialists must be enlisted in assurance checks') END;
+    ) THEN RAISE(ABORT, 'all active specialists must contribute to the assurance plan') END;
+    SELECT CASE WHEN json_array_length(
+        COALESCE(json_extract(NEW.review_contract_json, '$.assurance_plan.requirements'), '[]')
+    ) = 0 THEN RAISE(ABORT, 'task requires an assurance plan with applicable requirements') END;
 END;
 
 CREATE TRIGGER IF NOT EXISTS task_done_checks_guard
@@ -336,32 +330,6 @@ BEGIN
     SELECT RAISE(ABORT, 'implementation owner cannot perform assurance or control review');
 END;
 
-CREATE TRIGGER IF NOT EXISTS specialist_role_assurance_sync_insert
-AFTER INSERT ON specialist_roles
-WHEN NEW.active = 1
-BEGIN
-    INSERT OR IGNORE INTO task_checks(
-        id, task_id, check_type, criterion, specialist_role_id, required, created_at, updated_at
-    )
-    SELECT t.id || '-assurance-' || NEW.id, t.id, 'assurance',
-           'baseline assurance participation', NEW.id, 1, unixepoch(), unixepoch()
-    FROM tasks t JOIN task_states s ON s.id = t.state_id
-    WHERE s.assurance_on_entry = 1 AND s.terminal = 0;
-END;
-
-CREATE TRIGGER IF NOT EXISTS specialist_role_assurance_sync_activate
-AFTER UPDATE OF active ON specialist_roles
-WHEN NEW.active = 1 AND OLD.active = 0
-BEGIN
-    INSERT OR IGNORE INTO task_checks(
-        id, task_id, check_type, criterion, specialist_role_id, required, created_at, updated_at
-    )
-    SELECT t.id || '-assurance-' || NEW.id, t.id, 'assurance',
-           'baseline assurance participation', NEW.id, 1, unixepoch(), unixepoch()
-    FROM tasks t JOIN task_states s ON s.id = t.state_id
-    WHERE s.assurance_on_entry = 1 AND s.terminal = 0;
-END;
-
 CREATE TRIGGER IF NOT EXISTS task_demand_guard
 BEFORE INSERT ON tasks
 BEGIN
@@ -383,8 +351,6 @@ BEGIN
         json_array_length(NEW.work_units_json) < NEW.max_workers
         THEN RAISE(ABORT, 'parallel worker demand cannot exceed work units') END;
 END;
-
-INSERT OR IGNORE INTO meta(key, value) VALUES ('schema_version', '1');
 
 INSERT OR IGNORE INTO task_states(id, name, position, wip_limit, required_fields_json, terminal)
 VALUES

@@ -103,7 +103,7 @@ class CrossSuiteSemanticsTest(unittest.TestCase):
         self.assertIn("Recovery", coordination)
         self.assertIn("Lease renewal", coordination)
         for table in (
-            "meta", "task_states", "tasks", "task_intents", "task_dependencies",
+            "task_states", "tasks", "task_intents", "task_dependencies",
             "task_events", "intents", "research_references", "reference_intents",
             "reference_tasks", "specialist_roles", "task_checks", "evidence",
             "guidance", "guidance_references", "pull_capacity_leases",

@@ -32,9 +32,10 @@ Use one long-lived supervisor process or session plus dynamic specialist lanes:
   backpressure, and continuously schedules the next action;
 - Review lane: assurance/control workers perform task-bound review only;
 - Implementation lane: implementation workers perform task implementation only;
-- preparation/refinement/research and validation lanes are created only when
-  pullable work requires them. Ready replenishment belongs to a
-  research-capable preparation worker, not the low-cost supervisor.
+- preparation/refinement/research and validation lanes, plus
+  assurance-planning lanes, are created only when pullable work requires them.
+  Ready replenishment belongs to a research-capable preparation worker, not the
+  low-cost supervisor.
 
 An assurance/control worker may perform both functions for the same task and
 may serially review multiple compatible tasks. It must not implement a task it
@@ -125,7 +126,8 @@ empty, one worker finished, or no task is immediately pullable.
 The loop spans all non-terminal states, not only the currently active queue.
 Backlog is an active refinement queue in this mode: each iteration inventories
 the remaining Backlog, selects eligible candidates, and dispatches
-research-capable refinement workers to execute the Backlog → Ready process.
+research-capable refinement workers to execute the Backlog → Ready process,
+including assurance-plan synthesis before Ready admission.
 The mandate is not satisfied while an in-scope task remains in Backlog merely
 because Ready is temporarily full; the task may wait for admission capacity,
 but its refinement demand and next wake must remain visible.
@@ -228,12 +230,16 @@ Every supervisor wake performs a queue-drain scheduling pass:
 7. collect work from configured review/validation states before admitting new
    implementation when those states are the active constraint;
 8. prioritize the smallest unblocker that releases downstream pull capacity;
-9. group compatible assurance/control checks for serial specialist reuse;
-10. pull the next most-ready tasks only when downstream capacity exists;
-11. start only the workers necessary for current pullable work, each with a
+9. dispatch an assurance-planning worker for each outcome-sized task that needs
+   a plan; have it evaluate every active specialist role incrementally,
+   deduplicate the applicable requirements, and hand one manifest to the
+   implementation lane;
+10. group compatible assurance/control checks for serial specialist reuse;
+11. pull the next most-ready outcome tasks only when downstream capacity exists;
+12. start only the workers necessary for current pullable work, each with a
    bounded next action, expected progress checkpoint, and compact authority
    briefing;
-12. after every completion, rework result, validation result, or capacity release,
+13. after every completion, rework result, validation result, or capacity release,
    repeat the pass.
 
 In completion mode, the walk also runs periodically while workers remain active, not only after a
@@ -281,10 +287,11 @@ blocker.
 ## Task worker demand
 
 The task’s worker-demand contract defines serial, partitionable, or fan-out
-work, explicit work units, minimum/target/maximum workers, reuse policy,
-isolation, and aggregation. Do not create arbitrary parallel workers merely
-because capacity is available. Additional workers require already-defined
-independent work units.
+work, explicit bounded work units, minimum/target/maximum workers, reuse
+policy, isolation, and aggregation. Prefer one outcome-sized task with several
+internal work units over many microtasks that share one outcome. Do not create
+arbitrary parallel workers merely because capacity is available. Additional
+workers require already-defined independent work units.
 
 Every worker claim must name one bounded next action and an expected checkpoint;
 split or refine work that cannot be expressed that way before dispatch.
@@ -334,11 +341,13 @@ record the recovery event before dispatching again.
 
 ## Assurance and control
 
-When a task enters a state whose policy requires assurance, the Kanban helper
-asserts that every active specialist role has a required assurance check.
-Review workers consume those checks and any task-specific control checks. A
-worker may satisfy several role checks when qualified, but implementation
-remains isolated from assurance and control.
+Before a task enters a state whose policy requires assurance, a dedicated
+assurance-planning worker evaluates every active specialist role and records a
+single task-specific assurance manifest. Every specialist must contribute, but
+only applicable requirements become checks. The implementation briefing
+includes that manifest; independent review validates each requirement and its
+evidence. A worker may satisfy several requirements when qualified, but
+implementation remains isolated from assurance and control.
 
 Terminal states require all checks and evidence specified by their state policy
 to qualify before completion.

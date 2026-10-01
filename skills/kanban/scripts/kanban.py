@@ -33,6 +33,7 @@ STATE_POLICY_COLUMNS = {
 CHECK_COLUMNS = {
     "reviewer_role_id": "TEXT REFERENCES specialist_roles(id) ON DELETE RESTRICT",
     "reviewer_worker_id": "TEXT",
+    "source_roles_json": "TEXT NOT NULL DEFAULT '[]'",
 }
 
 
@@ -85,6 +86,19 @@ def manifest_list(path: str, label: str) -> list[dict[str, Any]]:
         fail(f"{label} manifest is not valid JSON: {exc}")
     if not isinstance(parsed, list) or not all(isinstance(item, dict) for item in parsed):
         fail(f"{label} manifest must be a JSON list of objects")
+    return parsed
+
+
+def manifest_document(path: str, label: str) -> dict[str, Any]:
+    manifest_path = Path(path)
+    if not manifest_path.is_file():
+        fail(f"{label} manifest is not a file: {path}")
+    try:
+        parsed = json.loads(manifest_path.read_text())
+    except (OSError, json.JSONDecodeError) as exc:
+        fail(f"{label} manifest is not valid JSON: {exc}")
+    if not isinstance(parsed, dict):
+        fail(f"{label} manifest must be a JSON object")
     return parsed
 
 
@@ -147,14 +161,14 @@ def migrate_legacy_rows(conn: sqlite3.Connection) -> None:
                    COALESCE(raw_json, '{}'), COALESCE(created_at, unixepoch()), COALESCE(updated_at, unixepoch())
             FROM legacy__intents""")
         conn.execute("""INSERT OR IGNORE INTO tasks(
-            id, state_id, task_type, summary, owner, scope, goal, validation_status,
+            id, state_id, task_type, summary, owner, scope,
             acceptance_json, details_json, created_at, updated_at)
             SELECT t.id,
                    COALESCE((SELECT s.id FROM task_states s WHERE s.name=t.column_name), 'backlog'),
                    CASE WHEN json_extract(t.raw_json, '$.task_type') IS NOT NULL
                         THEN json_extract(t.raw_json, '$.task_type') ELSE 'work' END,
-                   COALESCE(t.goal, t.id), COALESCE(t.owner, 'unassigned'), t.scope, t.goal,
-                   COALESCE(t.validation_status, 'not_started'), '[]', COALESCE(t.raw_json, '{}'),
+                   COALESCE(t.goal, t.id), COALESCE(t.owner, 'unassigned'), t.scope,
+                   '[]', COALESCE(t.raw_json, '{}'),
                    COALESCE(t.updated_at, unixepoch()), COALESCE(t.updated_at, unixepoch())
             FROM legacy__tasks t""")
         if "legacy__intent_work_links" in tables:
@@ -200,12 +214,36 @@ def migrate_legacy_rows(conn: sqlite3.Connection) -> None:
                 SELECT id, 1, 'principle', statement,
                 CASE WHEN status='active' THEN 'active' ELSE 'retired' END,
                 COALESCE(updated_at, unixepoch()) FROM legacy__principles""")
-        for row in conn.execute("SELECT id FROM tasks WHERE state_id IN (SELECT id FROM task_states WHERE assurance_on_entry = 1)"):
-            ensure_assurance_checks(conn, row[0])
     conn.execute("PRAGMA foreign_keys = OFF")
     for name in sorted({row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'legacy__%' AND name <> 'legacy__sqlite_sequence'")}):
         conn.execute(f"DROP TABLE IF EXISTS {_quote_identifier(name)}")
     conn.execute("PRAGMA foreign_keys = ON")
+    conn.commit()
+
+
+def migrate_assurance_contracts(conn: sqlite3.Connection) -> None:
+    """Preserve pre-plan assurance history when upgrading an existing database."""
+    roles = [row["id"] for row in conn.execute("SELECT id FROM specialist_roles WHERE active=1 ORDER BY id")]
+    for task in conn.execute(
+        """SELECT t.* FROM tasks t JOIN task_states s ON s.id=t.state_id
+           WHERE s.assurance_on_entry=1
+             AND (json_extract(t.review_contract_json, '$.assurance_plan') IS NULL)"""
+    ).fetchall():
+        checks = conn.execute("SELECT * FROM task_checks WHERE task_id=? AND required=1 ORDER BY id", (task["id"],)).fetchall()
+        if not checks:
+            continue
+        contributors = [{"role": role, "contribution": "Preserved from the pre-synthesis assurance roster."} for role in roles]
+        requirements = []
+        for check in checks:
+            source_roles = loads(check["source_roles_json"], []) if "source_roles_json" in check.keys() else []
+            source_roles = source_roles or ([check["specialist_role_id"]] if check["specialist_role_id"] else roles[:1])
+            requirements.append({
+                "id": check["id"], "type": check["check_type"], "criterion": check["criterion"],
+                "source_roles": source_roles, "required": True,
+            })
+        contract = loads(task["review_contract_json"], {}) or {}
+        contract["assurance_plan"] = {"contributors": contributors, "requirements": requirements}
+        conn.execute("UPDATE tasks SET review_contract_json=? WHERE id=?", (dumps(contract), task["id"]))
     conn.commit()
 
 
@@ -251,15 +289,17 @@ def init_db(conn: sqlite3.Connection, schema_path: Path = DEFAULT_SCHEMA_PATH, l
                     conn.execute(f"ALTER TABLE task_checks ADD COLUMN {column} {definition}")
             for trigger in (
                 "task_state_wip_guard", "task_insert_wip_guard",
-                "task_assurance_roster_guard", "task_done_checks_guard",
+                "task_assurance_roster_guard", "task_assurance_plan_guard", "task_done_checks_guard",
                 "task_done_evidence_guard", "task_check_delete_guard",
-                "task_reviewed_references_guard",
+                "task_reviewed_references_guard", "specialist_role_assurance_sync_insert",
+                "specialist_role_assurance_sync_activate",
             ):
                 conn.execute(f"DROP TRIGGER IF EXISTS {trigger}")
     with transaction(conn):
         conn.executescript(schema_path.read_text(encoding="utf-8"))
     migrate_dependency_cascade(conn)
     migrate_legacy_rows(conn)
+    migrate_assurance_contracts(conn)
 
 
 def require_task(conn: sqlite3.Connection, task_id: str) -> sqlite3.Row:
@@ -398,16 +438,76 @@ def task_event_list(conn: sqlite3.Connection, args: argparse.Namespace) -> None:
             print(f"{row['id']}\t{row['event_type']}\t{row['actor']}\t{row['summary']}")
 
 
-def ensure_assurance_checks(conn: sqlite3.Connection, task_id: str) -> None:
-    roles = conn.execute("SELECT id FROM specialist_roles WHERE active = 1 ORDER BY id").fetchall()
-    for role in roles:
-        role_id = str(role["id"])
-        conn.execute(
-            """INSERT OR IGNORE INTO task_checks(
-                 id, task_id, check_type, criterion, specialist_role_id, required, created_at, updated_at
-               ) VALUES(?, ?, 'assurance', 'baseline assurance participation', ?, 1, ?, ?)""",
-            (f"{task_id}-assurance-{role_id}", task_id, role_id, now(), now()),
-        )
+def normalize_assurance_plan(
+    conn: sqlite3.Connection, document: dict[str, Any]
+) -> tuple[list[dict[str, str]], list[tuple[str, str, str, list[str], int]], list[str]]:
+    """Validate the task assurance contract once for apply, validate, and gaps."""
+    contributors = document.get("contributors")
+    requirements = document.get("requirements")
+    errors: list[str] = []
+    if not isinstance(contributors, list) or not contributors:
+        errors.append("contributors list")
+        contributors = []
+    if not isinstance(requirements, list) or not requirements:
+        errors.append("applicable assurance requirements")
+        requirements = []
+
+    active_roles = {row["id"] for row in conn.execute("SELECT id FROM specialist_roles WHERE active=1")}
+    normalized_contributors: list[dict[str, str]] = []
+    contributor_ids: set[str] = set()
+    for item in contributors:
+        if not isinstance(item, dict):
+            errors.append("contributors must be objects")
+            continue
+        role = str(item.get("role", "")).strip()
+        contribution = str(item.get("contribution", "")).strip()
+        if role not in active_roles:
+            errors.append(f"unknown or inactive contributor:{role or '<empty>'}")
+        if role in contributor_ids:
+            errors.append(f"duplicate contributor:{role}")
+        if not contribution:
+            errors.append(f"empty contribution:{role or '<empty>'}")
+        contributor_ids.add(role)
+        normalized_contributors.append({"role": role, "contribution": contribution})
+    for role in sorted(active_roles - contributor_ids):
+        errors.append(f"contributor:{role}")
+
+    normalized: list[tuple[str, str, str, list[str], int]] = []
+    seen_ids: set[str] = set()
+    for item in requirements:
+        if not isinstance(item, dict):
+            errors.append("requirements must be objects")
+            continue
+        check_id = str(item.get("id", "")).strip()
+        check_type = str(item.get("type", item.get("check_type", ""))).strip()
+        criterion = str(item.get("criterion", "")).strip()
+        source_roles = item.get("source_roles", item.get("roles", []))
+        if isinstance(source_roles, str):
+            source_roles = [source_roles]
+        source_roles = [str(role).strip() for role in source_roles] if isinstance(source_roles, list) else []
+        if not check_id or not re.fullmatch(r"[a-z0-9][a-z0-9-]*", check_id):
+            errors.append(f"invalid check ID:{check_id or '<empty>'}")
+        if check_id in seen_ids:
+            errors.append(f"duplicate check ID:{check_id}")
+        seen_ids.add(check_id)
+        if check_type not in CHECK_TYPES or not criterion or not source_roles:
+            errors.append(f"incomplete requirement:{check_id or '<empty>'}")
+        unknown_roles = sorted(set(source_roles) - active_roles)
+        if unknown_roles:
+            errors.append(f"unknown requirement roles:{','.join(unknown_roles)}")
+        missing_from_contributors = sorted(set(source_roles) - contributor_ids)
+        if missing_from_contributors:
+            errors.append(f"requirement roles without contributions:{','.join(missing_from_contributors)}")
+        required = bool(item.get("required", not bool(item.get("optional", False))))
+        normalized.append((check_id, check_type, criterion, source_roles, int(required)))
+    return normalized_contributors, normalized, errors
+
+
+def assurance_plan_gaps(conn: sqlite3.Connection, task: sqlite3.Row | dict[str, Any]) -> list[str]:
+    contract = loads(task["review_contract_json"], {}) or {}
+    plan = contract.get("assurance_plan") or {}
+    _, _, errors = normalize_assurance_plan(conn, plan)
+    return errors
 
 
 def intent_add(conn: sqlite3.Connection, intent_id: str, intent_type: str, summary: str, details: dict[str, Any]) -> None:
@@ -484,22 +584,22 @@ def task_add(
     for intent_id in intent_ids:
         require_intent(conn, intent_id)
     target = state_id(conn, state)
+    if conn.execute("SELECT assurance_on_entry FROM task_states WHERE id=?", (target,)).fetchone()[0]:
+        fail("Tasks entering an assurance state require an applied assurance plan; create the task in an earlier state first")
     validate_task_requirements(conn, target, scope=scope, owner=owner, acceptance=acceptance, validation=validation, details=details)
     timestamp = now()
     with transaction(conn):
         conn.execute(
             """INSERT INTO tasks(
                  id, state_id, task_type, summary, owner, scope, acceptance_json,
-                 validation_status, details_json, created_at, updated_at
-               ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+               details_json, created_at, updated_at
+               ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
             (task_id, target, task_type, summary, owner, scope, dumps(acceptance),
-             "required" if validation else "not_started", dumps({**details, "validation": validation}),
+             dumps({**details, "validation": validation}),
              timestamp, timestamp),
         )
         for intent_id in intent_ids:
             conn.execute("INSERT INTO task_intents(task_id, intent_id) VALUES(?, ?)", (task_id, intent_id))
-        if conn.execute("SELECT assurance_on_entry FROM task_states WHERE id=?", (target,)).fetchone()[0]:
-            ensure_assurance_checks(conn, task_id)
         record_event(conn, task_id, "created", "Task created", payload={"state": state_name(conn, target)})
     print(f"created task {task_id}")
 
@@ -514,7 +614,7 @@ def task_list(conn: sqlite3.Connection, state: str | None, task_type: str | None
         params.append(task_type)
     where = " WHERE " + " AND ".join(f"({c})" for c in clauses) if clauses else ""
     for row in conn.execute(
-        f"SELECT t.id, s.name AS state, t.task_type, t.owner, t.summary FROM tasks t JOIN task_states s ON s.id=t.state_id{where} ORDER BY s.position, t.priority_rank, t.id",
+        f"SELECT t.id, s.name AS state, t.task_type, t.owner, t.summary FROM tasks t JOIN task_states s ON s.id=t.state_id{where} ORDER BY s.position, t.created_at, t.id",
         params,
     ):
         print(f"{row['state']}\t{row['id']}\t{row['task_type']}\t{row['owner']}\t{row['summary']}")
@@ -527,6 +627,8 @@ def task_show(conn: sqlite3.Connection, task_id: str) -> None:
     task["state"] = state_name(conn, task["state_id"])
     task["intents"] = [r[0] for r in conn.execute("SELECT intent_id FROM task_intents WHERE task_id=? ORDER BY intent_id", (task_id,))]
     task["checks"] = [dict(r) for r in conn.execute("SELECT * FROM task_checks WHERE task_id=? ORDER BY id", (task_id,))]
+    for check in task["checks"]:
+        check["source_roles"] = loads(check.get("source_roles_json"), [])
     task["guidance"] = []
     guidance_rows = conn.execute(
         """SELECT g.* FROM guidance g
@@ -601,8 +703,6 @@ def task_requeue(conn: sqlite3.Connection, args: argparse.Namespace) -> None:
         fail(f"Task {args.task_id} is already in {target['name']}")
     with transaction(conn):
         validate_task_requirements(conn, target_id, task=task)
-        if target["assurance_on_entry"]:
-            ensure_assurance_checks(conn, args.task_id)
         changed = conn.execute(
             "UPDATE tasks SET state_id=?, updated_at=? WHERE id=? AND state_id=?",
             (target_id, now(), args.task_id, task["state_id"]),
@@ -655,8 +755,6 @@ def task_move(conn: sqlite3.Connection, task_id: str, target: str, actor: str) -
     target_name = state_name(conn, target_id)
     with transaction(conn):
         validate_task_requirements(conn, target_id, task=task)
-        if conn.execute("SELECT assurance_on_entry FROM task_states WHERE id=?", (target_id,)).fetchone()[0]:
-            ensure_assurance_checks(conn, task_id)
         conn.execute("UPDATE tasks SET state_id=?, updated_at=? WHERE id=?", (target_id, now(), task_id))
         record_event(conn, task_id, "state_changed", f"Moved from {state_name(conn, task['state_id'])} to {target_name}", actor, {"from": state_name(conn, task["state_id"]), "to": target_name})
     print(f"moved task {task_id} to {target_name}")
@@ -729,7 +827,7 @@ def pull_candidates(conn: sqlite3.Connection, lease: sqlite3.Row | None = None) 
     candidates = []
     for task in conn.execute("""SELECT t.*, s.name AS state_name, s.next_state_id
         FROM tasks t JOIN task_states s ON s.id=t.state_id
-        ORDER BY COALESCE(t.priority_rank, 2147483647), t.created_at, t.id"""):
+        ORDER BY t.created_at, t.id"""):
         target = conn.execute("SELECT * FROM task_states WHERE id=?", (target_id or task["next_state_id"],)).fetchone()
         blockers: list[str] = []
         if target is None:
@@ -788,8 +886,6 @@ def claim_task_in_transaction(conn: sqlite3.Connection, task_id: str, actor: str
                      {"state": task["state_name"], **({"lease_id": lease_id} if lease_id else {})})
         return {"id": task_id, "state": task["state_name"], "target_state": target["name"], "review_claim": True}
     validate_task_requirements(conn, target_id, task=task)
-    if target["assurance_on_entry"]:
-        ensure_assurance_checks(conn, task_id)
     changed = conn.execute("UPDATE tasks SET state_id=?, owner=?, updated_at=? WHERE id=? AND state_id=?", (target_id, actor, now(), task_id, task["state_id"])).rowcount
     if changed != 1:
         fail(f"Task {task_id} was claimed concurrently; retry pull")
@@ -922,69 +1018,44 @@ def task_demand_set(conn: sqlite3.Connection, args: argparse.Namespace) -> None:
 
 def review_plan_apply(conn: sqlite3.Connection, args: argparse.Namespace) -> None:
     require_task(conn, args.task_id)
-    manifest = manifest_list(args.manifest, "Review plan")
-    if not manifest:
-        fail("Review plan manifest cannot be empty")
-    normalized = []
-    seen_ids = set()
-    for item in manifest:
-        check_id = str(item.get("id", "")).strip()
-        check_type = str(item.get("type", item.get("check_type", ""))).strip()
-        criterion = str(item.get("criterion", "")).strip()
-        role = item.get("role", item.get("specialist_role_id"))
-        role = str(role).strip() if role is not None else None
-        if not check_id or not re.fullmatch(r"[a-z0-9][a-z0-9-]*", check_id):
-            fail(f"Review plan check ID is invalid: {check_id or '<empty>'}")
-        if check_id in seen_ids:
-            fail(f"Review plan contains duplicate check ID: {check_id}")
-        seen_ids.add(check_id)
-        if check_type not in CHECK_TYPES or not criterion:
-            fail(f"Review plan entry {check_id} requires a valid type and criterion")
-        if role and conn.execute("SELECT 1 FROM specialist_roles WHERE id=? AND active=1", (role,)).fetchone() is None:
-            fail(f"Review plan specialist role is unknown or inactive: {role}")
-        required = bool(item.get("required", not bool(item.get("optional", False))))
-        normalized.append((check_id, check_type, criterion, role, int(required)))
+    document = manifest_document(args.manifest, "Review plan")
+    normalized_contributors, normalized, errors = normalize_assurance_plan(conn, document)
+    if errors:
+        fail(f"Review plan is invalid: {errors[0]}")
     timestamp = now()
     inserted = updated = unchanged = 0
+    contract = loads(require_task(conn, args.task_id)["review_contract_json"], {}) or {}
+    contract["assurance_plan"] = {"contributors": normalized_contributors, "requirements": [
+        {"id": item[0], "type": item[1], "criterion": item[2], "source_roles": item[3], "required": bool(item[4])}
+        for item in normalized
+    ]}
     with transaction(conn):
-        ensure_assurance_checks(conn, args.task_id)
-        for check_id, check_type, criterion, role, required in normalized:
+        conn.execute("UPDATE tasks SET review_contract_json=?, updated_at=? WHERE id=?", (dumps(contract), timestamp, args.task_id))
+        for check_id, check_type, criterion, source_roles, required in normalized:
+            role = source_roles[0]
+            source_roles_json = dumps(source_roles)
             existing = conn.execute("SELECT * FROM task_checks WHERE id=?", (check_id,)).fetchone()
             if existing is not None:
                 if existing["task_id"] != args.task_id:
                     fail(f"Review plan check ID belongs to another task: {check_id}")
                 if any(existing[key] != value for key, value in (
                     ("check_type", check_type), ("criterion", criterion),
-                    ("specialist_role_id", role),
+                    ("specialist_role_id", role), ("source_roles_json", source_roles_json),
                 )) and existing["status"] != "pending":
                     fail(f"Cannot change completed review check: {check_id}")
-                conn.execute("UPDATE task_checks SET required=?, updated_at=? WHERE id=?", (required, timestamp, check_id))
-                if existing["required"] == required and all(existing[key] == value for key, value in (("check_type", check_type), ("criterion", criterion), ("specialist_role_id", role))):
+                conn.execute("UPDATE task_checks SET required=?, source_roles_json=?, updated_at=? WHERE id=?", (required, source_roles_json, timestamp, check_id))
+                if existing["required"] == required and all(existing[key] == value for key, value in (("check_type", check_type), ("criterion", criterion), ("specialist_role_id", role), ("source_roles_json", source_roles_json))):
                     unchanged += 1
                 else:
                     updated += 1
             else:
                 conn.execute(
-                    """INSERT INTO task_checks(id, task_id, check_type, criterion, specialist_role_id, required, created_at, updated_at)
-                       VALUES(?, ?, ?, ?, ?, ?, ?, ?)""",
-                    (check_id, args.task_id, check_type, criterion, role, required, timestamp, timestamp),
+                    """INSERT INTO task_checks(id, task_id, check_type, criterion, specialist_role_id, source_roles_json, required, created_at, updated_at)
+                       VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    (check_id, args.task_id, check_type, criterion, role, source_roles_json, required, timestamp, timestamp),
                 )
                 inserted += 1
-    print(json.dumps({"task_id": args.task_id, "inserted": inserted, "updated": updated, "unchanged": unchanged, "total": len(normalized)}, sort_keys=True))
-
-
-def check_add(conn: sqlite3.Connection, args: argparse.Namespace) -> None:
-    require_task(conn, args.task_id)
-    if args.check_type not in CHECK_TYPES:
-        fail("check-type must be assurance or control")
-    if args.role and conn.execute("SELECT 1 FROM specialist_roles WHERE id=?", (args.role,)).fetchone() is None:
-        fail(f"Unknown specialist role: {args.role}")
-    with transaction(conn):
-        conn.execute(
-            """INSERT INTO task_checks(id, task_id, check_type, criterion, specialist_role_id,
-               required, created_at, updated_at) VALUES(?, ?, ?, ?, ?, ?, ?, ?)""",
-            (args.check_id, args.task_id, args.check_type, args.criterion, args.role, int(not args.optional), now(), now()),
-        )
+    print(json.dumps({"task_id": args.task_id, "contributors": len(normalized_contributors), "inserted": inserted, "updated": updated, "unchanged": unchanged, "total": len(normalized)}, sort_keys=True))
 
 
 def check_record(conn: sqlite3.Connection, args: argparse.Namespace) -> None:
@@ -1016,7 +1087,9 @@ def check_record(conn: sqlite3.Connection, args: argparse.Namespace) -> None:
         fail("Recorded checks require --reviewer-role")
     if conn.execute("SELECT 1 FROM specialist_roles WHERE id=? AND active=1", (reviewer_role_id,)).fetchone() is None:
         fail(f"Reviewer specialist role is unknown or inactive: {reviewer_role_id}")
-    if check["specialist_role_id"] and reviewer_role_id != check["specialist_role_id"]:
+    source_roles = loads(check["source_roles_json"], []) if "source_roles_json" in check.keys() else []
+    source_roles = source_roles or ([check["specialist_role_id"]] if check["specialist_role_id"] else [])
+    if source_roles and reviewer_role_id not in source_roles:
         fail("Reviewer role must match the specialist role assigned to the check")
     task = require_task(conn, args.task_id)
     if (task["owner"] or "").strip() == reviewer_worker_id:
@@ -1482,16 +1555,13 @@ def validate(conn: sqlite3.Connection) -> None:
             successor = conn.execute("SELECT previous_state_id FROM task_states WHERE id=?", (row["next_state_id"],)).fetchone()
             if successor is None or successor["previous_state_id"] != row["id"]:
                 errors.append(f"{row['id']}: successor does not point back")
-    for row in conn.execute("SELECT id, state_id FROM tasks"):
+    for row in conn.execute("SELECT * FROM tasks"):
         if conn.execute("SELECT 1 FROM task_states WHERE id=? AND active=1", (row["state_id"],)).fetchone() is None:
             errors.append(f"{row['id']}: invalid task state")
         if conn.execute("SELECT assurance_on_entry FROM task_states WHERE id=?", (row["state_id"],)).fetchone()[0]:
-            missing = conn.execute("""SELECT r.id FROM specialist_roles r
-                WHERE r.active=1 AND NOT EXISTS (
-                  SELECT 1 FROM task_checks c WHERE c.task_id=? AND c.check_type='assurance'
-                    AND c.specialist_role_id=r.id AND c.required=1)""", (row["id"],)).fetchall()
-            if missing:
-                errors.append(f"{row['id']}: missing specialist assurance checks")
+            gaps = assurance_plan_gaps(conn, row)
+            if gaps:
+                errors.append(f"{row['id']}: incomplete assurance plan ({', '.join(gaps)})")
     for row in conn.execute("SELECT id, status, rationale FROM task_checks"):
         if row["status"] == "not_applicable" and not (row["rationale"] or "").strip():
             errors.append(f"{row['id']}: not-applicable check needs rationale")
@@ -1520,9 +1590,6 @@ def build_parser() -> argparse.ArgumentParser:
     p = intent.add_parser("show"); p.add_argument("intent_id")
     p = intent.add_parser("status"); p.add_argument("intent_id"); p.add_argument("state"); p.add_argument("--closure"); p.add_argument("--reason")
 
-    p_goal = sub.add_parser("goal"); goal = p_goal.add_subparsers(dest="goal_command", required=True)
-    p = goal.add_parser("capture"); p.add_argument("intent_id"); p.add_argument("summary"); p.add_argument("--type", dest="intent_type", default="problem"); p.add_argument("--success-criterion", action="append", default=[]); p.add_argument("--constraint", action="append", default=[]); p.add_argument("--autonomy"); p.add_argument("--stop-condition", action="append", default=[])
-
     p_task = sub.add_parser("task"); task = p_task.add_subparsers(dest="task_command", required=True)
     p = task.add_parser("add"); p.add_argument("task_id"); p.add_argument("summary"); p.add_argument("--intent", action="append", dest="intents", default=[]); p.add_argument("--state", default="Backlog"); p.add_argument("--type", dest="task_type", default="work"); p.add_argument("--owner", default="unassigned"); p.add_argument("--scope"); p.add_argument("--acceptance", action="append", default=[]); p.add_argument("--validation", action="append", default=[]); p.add_argument("--details", default="{}")
     p = task.add_parser("list"); p.add_argument("--state"); p.add_argument("--type", dest="task_type")
@@ -1537,7 +1604,7 @@ def build_parser() -> argparse.ArgumentParser:
     p = task.add_parser("dependency"); dep = p.add_subparsers(dest="dependency_command", required=True); q = dep.add_parser("add"); q.add_argument("task_id"); q.add_argument("dependency_id"); q = dep.add_parser("remove"); q.add_argument("task_id"); q.add_argument("dependency_id")
     p = task.add_parser("demand"); demand = p.add_subparsers(dest="demand_command", required=True); q = demand.add_parser("set"); q.add_argument("task_id"); q.add_argument("--parallelism", choices=("serial", "partitionable", "fan-out"), required=True); q.add_argument("--min-workers", type=int, required=True); q.add_argument("--target-workers", type=int, required=True); q.add_argument("--max-workers", type=int, required=True); q.add_argument("--work-units", default="[]"); q.add_argument("--reuse-policy", required=True); q.add_argument("--isolation", required=True); q.add_argument("--aggregation", required=True)
 
-    p_review = sub.add_parser("review"); review = p_review.add_subparsers(dest="review_command", required=True); p = review.add_parser("plan"); plan = p.add_subparsers(dest="plan_command", required=True); q = plan.add_parser("apply"); q.add_argument("task_id"); q.add_argument("--manifest", required=True); p = review.add_parser("check"); checks = p.add_subparsers(dest="check_command", required=True); q = checks.add_parser("add"); q.add_argument("check_id"); q.add_argument("task_id"); q.add_argument("check_type", choices=CHECK_TYPES); q.add_argument("criterion"); q.add_argument("--role"); q.add_argument("--optional", action="store_true"); q = checks.add_parser("record"); q.add_argument("check_id"); q.add_argument("task_id"); q.add_argument("status", choices=("passed", "failed", "not_applicable")); q.add_argument("--reviewer"); q.add_argument("--reviewer-role"); q.add_argument("--reviewer-worker-id"); q.add_argument("--finding"); q.add_argument("--rationale"); q = checks.add_parser("list"); q.add_argument("task_id")
+    p_review = sub.add_parser("review"); review = p_review.add_subparsers(dest="review_command", required=True); p = review.add_parser("plan"); plan = p.add_subparsers(dest="plan_command", required=True); q = plan.add_parser("apply"); q.add_argument("task_id"); q.add_argument("--manifest", required=True); p = review.add_parser("check"); checks = p.add_subparsers(dest="check_command", required=True); q = checks.add_parser("record"); q.add_argument("check_id"); q.add_argument("task_id"); q.add_argument("status", choices=("passed", "failed", "not_applicable")); q.add_argument("--reviewer"); q.add_argument("--reviewer-role"); q.add_argument("--reviewer-worker-id"); q.add_argument("--finding"); q.add_argument("--rationale"); q = checks.add_parser("list"); q.add_argument("task_id")
     p = sub.add_parser("evidence"); ev = p.add_subparsers(dest="evidence_command", required=True); q = ev.add_parser("add"); q.add_argument("evidence_id"); q.add_argument("task_id"); q.add_argument("artifact"); q.add_argument("--check-id"); q.add_argument("--revision"); q.add_argument("--probe"); q.add_argument("--result", required=True); q.add_argument("--producer", required=True); q.add_argument("--location"); q.add_argument("--content-hash"); q = ev.add_parser("batch"); q.add_argument("task_id"); q.add_argument("--manifest", required=True); q.add_argument("--revision"); q.add_argument("--producer", required=True); q = ev.add_parser("list"); q.add_argument("task_id"); q.add_argument("--check-id"); q.add_argument("--criterion"); q.add_argument("--revision"); q.add_argument("--producer"); q.add_argument("--result"); q.add_argument("--artifact"); q.add_argument("--json", action="store_true", dest="as_json"); q = ev.add_parser("show"); q.add_argument("evidence_id"); q.add_argument("--json", action="store_true", dest="as_json")
 
     p_role = sub.add_parser("specialist"); role = p_role.add_subparsers(dest="specialist_command", required=True); q = role.add_parser("add"); q.add_argument("role_id"); q.add_argument("name"); q.add_argument("purpose"); q.add_argument("description"); q = role.add_parser("activate"); q.add_argument("role_id"); q = role.add_parser("deactivate"); q.add_argument("role_id"); role.add_parser("list")
@@ -1560,10 +1627,7 @@ def dispatch(args: argparse.Namespace, conn: sqlite3.Connection) -> int:
         elif args.state_command == "set": state_set(conn, args)
         else: state_list(conn)
         return 0
-    if args.command in ("intent", "goal"):
-        if args.command == "goal":
-            details = {"success_criteria": args.success_criterion, "constraints": args.constraint, "autonomy": args.autonomy, "stop_conditions": args.stop_condition}
-            intent_add(conn, args.intent_id, args.intent_type, args.summary, details); return 0
+    if args.command == "intent":
         if args.intent_command == "add": intent_add(conn, args.intent_id, args.intent_type, args.summary, json_object(args.details, "details"))
         elif args.intent_command == "list": intent_list(conn)
         elif args.intent_command == "show": intent_show(conn, args.intent_id)
@@ -1587,7 +1651,6 @@ def dispatch(args: argparse.Namespace, conn: sqlite3.Connection) -> int:
         return 0
     if args.command == "review":
         if args.review_command == "plan": review_plan_apply(conn, args)
-        elif args.check_command == "add": check_add(conn, args)
         elif args.check_command == "record": check_record(conn, args)
         else:
             for row in conn.execute("SELECT id, check_type, criterion, specialist_role_id, status, reviewer, reviewer_role_id, reviewer_worker_id FROM task_checks WHERE task_id=? ORDER BY id", (args.task_id,)):

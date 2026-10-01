@@ -44,6 +44,22 @@ class KanbanKernelTest(unittest.TestCase):
             "--details", '{"plan":"bounded implementation"}',
             "--details", '{"plan":"implement and validate one bounded slice"}',
         )
+        self.apply_assurance_plan(task_id)
+
+    def apply_assurance_plan(self, task_id, requirement_id=None):
+        roles = [row["id"] for row in self._all("SELECT id FROM specialist_roles WHERE active=1 ORDER BY id")]
+        manifest = {
+            "contributors": [{"role": role, "contribution": f"Reviewed applicability for {task_id}."} for role in roles],
+            "requirements": [{
+                "id": requirement_id or f"{task_id}-bounded-proof",
+                "type": "assurance",
+                "criterion": "The bounded outcome is independently validated.",
+                "source_roles": ["software-architecture"],
+            }],
+        }
+        path = Path(self.tempdir.name) / f"{task_id}-review-plan.json"
+        path.write_text(json.dumps(manifest))
+        self.run_cli("review", "plan", "apply", task_id, "--manifest", str(path))
 
     def test_intents_are_typed_and_tasks_have_many_to_many_intents(self):
         self.run_cli("intent", "add", "feature", "Improve the product", "--type", "feature")
@@ -68,7 +84,8 @@ class KanbanKernelTest(unittest.TestCase):
         self.make_task()
         self.run_cli("task", "move", "task-1", "Ready")
         expected = self.row("SELECT COUNT(*) FROM specialist_roles WHERE active=1")[0]
-        self.assertEqual(self.row("SELECT COUNT(*) FROM task_checks WHERE task_id='task-1' AND check_type='assurance'")[0], expected)
+        self.assertEqual(self.row("SELECT COUNT(*) FROM task_checks WHERE task_id='task-1' AND check_type='assurance'")[0], 1)
+        self.assertEqual(self.row("SELECT COUNT(*) FROM json_each((SELECT review_contract_json FROM tasks WHERE id='task-1'), '$.assurance_plan.contributors')")[0], expected)
         self.run_cli("task", "move", "task-1", "Active")
         self.run_cli("evidence", "add", "implementation-proof", "task-1", "bounded artifact", "--result", "pass", "--producer", "implementer")
         with sqlite3.connect(self.db) as conn:
@@ -99,6 +116,7 @@ class KanbanKernelTest(unittest.TestCase):
         self.run_cli("task", "move", "one", "Active")
         for task_id in ("two", "three", "four"):
             self.run_cli("task", "add", task_id, task_id, "--intent", "goal", "--owner", "worker", "--scope", "one slice", "--acceptance", "accepted", "--validation", "independent evidence", "--details", '{"plan":"implement and validate one bounded slice"}')
+            self.apply_assurance_plan(task_id)
             self.run_cli("task", "move", task_id, "Ready")
             if task_id != "four":
                 self.run_cli("task", "move", task_id, "Active")
@@ -156,6 +174,7 @@ class KanbanKernelTest(unittest.TestCase):
     def test_pull_next_selects_and_claims_atomically(self):
         self.make_task("first")
         self.run_cli("task", "add", "second", "Later work", "--intent", "goal", "--scope", "one slice", "--acceptance", "accepted", "--validation", "independent evidence", "--owner", "worker", "--details", '{"plan":"bounded implementation"}')
+        self.apply_assurance_plan("second")
         self.run_cli("task", "move", "first", "Ready")
         self.run_cli("task", "move", "second", "Ready")
         output = io.StringIO()
@@ -176,6 +195,7 @@ class KanbanKernelTest(unittest.TestCase):
         self.run_cli("state", "add", "build", "Build", "--position", "70", "--previous", "intake", "--worker-entry", "--required-fields", "[\"scope\",\"worker\"]")
         self.run_cli("state", "add", "qa", "Quality Assurance", "--position", "80", "--previous", "build", "--next", "ship", "--assurance-on-entry", "--review-queue")
         self.run_cli("task", "add", "custom-task", "Custom workflow task", "--intent", "goal", "--state", "intake", "--owner", "worker", "--scope", "one slice")
+        self.apply_assurance_plan("custom-task")
         self.run_cli("pull", "next", "--claim", "--actor", "worker-1")
         self.assertEqual(self.row("SELECT s.name FROM tasks t JOIN task_states s ON s.id=t.state_id WHERE t.id='custom-task'")[0], "Build")
         self.run_cli("task", "move", "custom-task", "qa")
@@ -189,6 +209,7 @@ class KanbanKernelTest(unittest.TestCase):
         self.run_cli("intent", "add", "goal", "Purgeable work")
         self.run_cli("state", "add", "archive", "Archive", "--position", "45", "--previous", "review", "--next", "done", "--terminal")
         self.run_cli("task", "add", "old-task", "Old task", "--intent", "goal", "--owner", "worker", "--scope", "one slice", "--acceptance", "accepted", "--validation", "validated", "--details", '{"plan":"bounded implementation"}')
+        self.apply_assurance_plan("old-task")
         self.run_cli("task", "add", "survivor", "Surviving task", "--intent", "goal")
         self.run_cli("task", "dependency", "add", "survivor", "old-task")
         self.run_cli("task", "move", "old-task", "Ready")
@@ -289,10 +310,14 @@ class KanbanKernelTest(unittest.TestCase):
     def test_batch_review_plan_and_evidence_are_atomic(self):
         self.make_task("batch-task")
         review_manifest = Path(self.tempdir.name) / "review-plan.json"
-        review_manifest.write_text(json.dumps([
-            {"id": "api-contract", "type": "assurance", "criterion": "API matches design", "role": "software-architecture"},
-            {"id": "security-boundary", "type": "control", "criterion": "Unauthorized access is rejected", "role": "security-privacy-compliance"},
-        ]))
+        roles = [row["id"] for row in self._all("SELECT id FROM specialist_roles WHERE active=1 ORDER BY id")]
+        review_manifest.write_text(json.dumps({
+            "contributors": [{"role": role, "contribution": "Reviewed applicability."} for role in roles],
+            "requirements": [
+                {"id": "api-contract", "type": "assurance", "criterion": "API matches design", "source_roles": ["software-architecture"]},
+                {"id": "security-boundary", "type": "control", "criterion": "Unauthorized access is rejected", "source_roles": ["security-privacy-compliance"]},
+            ],
+        }))
         output = io.StringIO()
         with contextlib.redirect_stdout(output):
             self.run_cli("review", "plan", "apply", "batch-task", "--manifest", str(review_manifest))
@@ -334,16 +359,16 @@ class KanbanKernelTest(unittest.TestCase):
         with self.assertRaises(SystemExit):
             self.run_cli("reference", "update", "source-1")
 
-    def test_new_or_reactivated_specialist_is_synced_to_unfinished_assurance_tasks(self):
+    def test_new_or_reactivated_specialist_requires_assurance_plan_refresh(self):
         self.make_task("roster-task")
         self.run_cli("task", "move", "roster-task", "Ready")
         before = self.row("SELECT COUNT(*) FROM task_checks WHERE task_id='roster-task'")[0]
         self.run_cli("specialist", "add", "new-specialist", "New specialist", "new purpose", "new description")
         after_add = self.row("SELECT COUNT(*) FROM task_checks WHERE task_id='roster-task'")[0]
-        self.assertEqual(after_add, before + 1)
+        self.assertEqual(after_add, before)
         self.run_cli("specialist", "deactivate", "new-specialist")
         self.run_cli("specialist", "activate", "new-specialist")
-        self.assertEqual(self.row("SELECT COUNT(*) FROM task_checks WHERE task_id='roster-task' AND specialist_role_id='new-specialist'")[0], 1)
+        self.assertEqual(self.row("SELECT COUNT(*) FROM task_checks WHERE task_id='roster-task' AND specialist_role_id='new-specialist'")[0], 0)
 
     def test_task_events_can_be_added_and_listed(self):
         self.make_task("events")
