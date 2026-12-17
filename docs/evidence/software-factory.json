@@ -1,0 +1,235 @@
+{
+  "caveats": [],
+  "claims": [
+    {
+      "caveats": [
+        "Evidence supports the operating model, not a universal implementation technology."
+      ],
+      "confidence": "medium",
+      "id": "platform-product",
+      "kind": "inferred",
+      "method": "Triangulated synthesis of platform engineering guidance and DORA findings.",
+      "sources": [
+        "cncf-platforms"
+      ],
+      "text": "A software factory should be operated as an internal product with self-service golden paths, not merely assembled as a central CI toolchain."
+    },
+    {
+      "caveats": [
+        "Survey evidence is associational, not a causal guarantee."
+      ],
+      "confidence": "medium",
+      "id": "independence",
+      "kind": "source-fact",
+      "method": "Direct summary of DORA 2024 platform engineering findings.",
+      "sources": [
+        "dora-2024"
+      ],
+      "text": "Developer independence is associated with better productivity outcomes, while mandatory platform use can add handoffs and reduce throughput or stability."
+    },
+    {
+      "caveats": [
+        "The target level should be risk-based by artifact class."
+      ],
+      "confidence": "high",
+      "id": "provenance",
+      "kind": "source-fact",
+      "method": "Direct summary of SLSA v1.2 build tracks.",
+      "sources": [
+        "slsa-build"
+      ],
+      "text": "SLSA Build L1 requires provenance to exist and higher build levels add signed provenance, hosted-build controls, and stronger isolation/tamper resistance."
+    },
+    {
+      "caveats": [
+        "A framework is not evidence that controls are implemented."
+      ],
+      "confidence": "high",
+      "id": "secure-lifecycle",
+      "kind": "source-fact",
+      "method": "Direct summary of NIST SP 800-218.",
+      "sources": [
+        "nist-ssdf"
+      ],
+      "text": "NIST SSDF organizes secure software practices into preparing the organization, protecting software, producing secure software, and responding to vulnerabilities."
+    },
+    {
+      "caveats": [
+        "Retention, privacy, cardinality, and backend choices remain design decisions."
+      ],
+      "confidence": "high",
+      "id": "observability",
+      "kind": "source-fact",
+      "method": "Direct summary of OpenTelemetry documentation.",
+      "sources": [
+        "otel"
+      ],
+      "text": "A factory needs correlated traces, metrics, and logs to make delivery and runtime behavior inspectable; OpenTelemetry standardizes collection/export but is not a backend."
+    },
+    {
+      "caveats": [
+        "Exact SLOs depend on product criticality and owner authority."
+      ],
+      "confidence": "medium",
+      "id": "reliability",
+      "kind": "inferred",
+      "method": "Synthesis of SLO, observability, and delivery-performance guidance.",
+      "sources": [
+        "sre-slo"
+      ],
+      "text": "Factory capabilities should expose user-centered reliability objectives, rollout stop conditions, and rollback/recovery evidence rather than treating deployment success as operational readiness."
+    },
+    {
+      "caveats": [
+        "Guidance is general; the first path must be selected from the project portfolio."
+      ],
+      "confidence": "high",
+      "id": "mvp-platform",
+      "kind": "source-fact",
+      "method": "Direct summary of DORA platform engineering guidance.",
+      "sources": [
+        "dora-2025-platform"
+      ],
+      "text": "DORA recommends starting with a minimum viable platform focused on a common golden path, gathering feedback, and designing for extensibility rather than attempting a big-bang platform."
+    }
+  ],
+  "created_at": "2026-12-05T03:31:51Z",
+  "manifest_version": 1,
+  "sources": [
+    {
+      "hash": "",
+      "id": "dora-2024",
+      "license": "Public web source; verify reuse terms before redistribution",
+      "notes": [
+        "Platform engineering improves productivity but can reduce throughput/stability; user independence and feedback matter."
+      ],
+      "path": "",
+      "publisher": "Google Cloud / DORA",
+      "query": "",
+      "retrieved_at": "2026-12-04T00:00:00-07:00",
+      "title": "2024 DORA Report",
+      "url": "https://dora.dev/research/2024/dora-report/",
+      "version": "2024"
+    },
+    {
+      "hash": "",
+      "id": "cncf-platforms",
+      "license": "Public web source; verify reuse terms before redistribution",
+      "notes": [
+        "Internal platforms expose interfaces, golden paths, and platform capabilities as a product."
+      ],
+      "path": "",
+      "publisher": "CNCF TAG App Delivery",
+      "query": "",
+      "retrieved_at": "2026-12-04T00:00:00-07:00",
+      "title": "CNCF Platforms White Paper",
+      "url": "https://tag-app-delivery.cncf.io/whitepapers/platforms/",
+      "version": "2023"
+    },
+    {
+      "hash": "",
+      "id": "cncf-maturity",
+      "license": "Public web source; verify reuse terms before redistribution",
+      "notes": [
+        "Maturity includes people, processes, policies, technology, self-service, and feedback."
+      ],
+      "path": "",
+      "publisher": "CNCF TAG App Delivery",
+      "query": "",
+      "retrieved_at": "2026-12-04T00:00:00-07:00",
+      "title": "Platform Engineering Maturity Model",
+      "url": "https://tag-app-delivery.cncf.io/whitepapers/platform-eng-maturity-model/",
+      "version": "2024"
+    },
+    {
+      "hash": "",
+      "id": "nist-ssdf",
+      "license": "Public web source; verify reuse terms before redistribution",
+      "notes": [
+        "Secure development includes prepare, protect, produce, and respond practices."
+      ],
+      "path": "",
+      "publisher": "NIST",
+      "query": "",
+      "retrieved_at": "2026-12-04T00:00:00-07:00",
+      "title": "SP 800-218 Secure Software Development Framework 1.1",
+      "url": "https://csrc.nist.gov/pubs/sp/800/218/final",
+      "version": "1.1"
+    },
+    {
+      "hash": "",
+      "id": "slsa-build",
+      "license": "Public web source; verify reuse terms before redistribution",
+      "notes": [
+        "Build platforms should produce provenance, isolate builds, and increase authenticity/accuracy guarantees by level."
+      ],
+      "path": "",
+      "publisher": "SLSA",
+      "query": "",
+      "retrieved_at": "2026-12-04T00:00:00-07:00",
+      "title": "SLSA v1.2 Build Requirements",
+      "url": "https://slsa.dev/spec/v1.2/build-requirements",
+      "version": "1.2"
+    },
+    {
+      "hash": "",
+      "id": "spdx",
+      "license": "Public web source; verify reuse terms before redistribution",
+      "notes": [
+        "Standardized BOM metadata supports interoperable component and license records."
+      ],
+      "path": "",
+      "publisher": "SPDX",
+      "query": "",
+      "retrieved_at": "2026-12-04T00:00:00-07:00",
+      "title": "SPDX Specification 3.0.1",
+      "url": "https://spdx.dev/specifications/",
+      "version": "3.0.1"
+    },
+    {
+      "hash": "",
+      "id": "otel",
+      "license": "Public web source; verify reuse terms before redistribution",
+      "notes": [
+        "Traces, metrics, and logs provide correlated system signals; OTel is not itself a backend."
+      ],
+      "path": "",
+      "publisher": "OpenTelemetry",
+      "query": "",
+      "retrieved_at": "2026-12-04T00:00:00-07:00",
+      "title": "Observability Primer and Signals",
+      "url": "https://opentelemetry.io/docs/concepts/observability-primer/",
+      "version": "current"
+    },
+    {
+      "hash": "",
+      "id": "sre-slo",
+      "license": "Public web source; verify reuse terms before redistribution",
+      "notes": [
+        "User-visible objectives and error budgets guide reliability decisions; not every product needs 24/7 SLOs."
+      ],
+      "path": "",
+      "publisher": "Google SRE",
+      "query": "",
+      "retrieved_at": "2026-12-04T00:00:00-07:00",
+      "title": "Service Level Objectives",
+      "url": "https://sre.google/sre-book/service-level-objectives/",
+      "version": "current"
+    },
+    {
+      "hash": "",
+      "id": "dora-2025-platform",
+      "license": "Public web source; verify reuse terms before redistribution",
+      "notes": [
+        "Recommends minimum viable platforms, user-centered self-service, clear feedback, extensibility, and balanced delivery/experience metrics."
+      ],
+      "path": "",
+      "publisher": "DORA",
+      "query": "",
+      "retrieved_at": "2026-12-04T00:00:00-07:00",
+      "title": "Platform engineering capability guidance",
+      "url": "https://dora.dev/capabilities/platform-engineering/",
+      "version": "2025 research"
+    }
+  ]
+}

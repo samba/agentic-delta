@@ -77,6 +77,13 @@
           "status": "installed",
           "capabilities": ["execution telemetry", "stage decision logs", "learning aggregates"],
           "keywords": ["ledger", "telemetry", "events", "stage records"]
+        },
+        {
+          "name": "feature-evolution",
+          "path": "skills/feature-evolution",
+          "status": "installed",
+          "capabilities": ["proposal review", "specialist-informed design", "adversarial plan refinement", "incremental implementation traceability"],
+          "keywords": ["feature", "capability", "architecture", "design", "implementation plan", "adversarial review"]
         }
       ]
     },

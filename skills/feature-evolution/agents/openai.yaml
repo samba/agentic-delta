@@ -1,0 +1,6 @@
+interface:
+  display_name: "Feature Evolution"
+  short_description: "Design and deliver reviewed feature changes"
+  default_prompt: "Use $feature-evolution to review this repository proposal, coordinate specialist and adversarial design review, persist a refined plan, and track implementation evidence through completion."
+policy:
+  allow_implicit_invocation: true
