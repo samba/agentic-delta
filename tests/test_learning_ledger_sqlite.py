@@ -25,7 +25,7 @@ class SqliteLearningLedgerTest(unittest.TestCase):
     def tearDown(self):
         self.tempdir.cleanup()
 
-    def test_append_and_aggregate_use_ledger_artifacts_not_kanban_schema(self):
+    def test_append_and_aggregate_use_canonical_kanban_events_and_exports(self):
         end_day = datetime.now(UTC).date().isoformat()
         event = {
             "ts_utc": f"{end_day}T12:00:00Z",
@@ -41,7 +41,11 @@ class SqliteLearningLedgerTest(unittest.TestCase):
             LEDGER.main(["append", "--project", str(self.project), "--json", json.dumps(event)]),
             0,
         )
-        self.assertTrue((self.project / ".learning-ledger" / "raw").exists())
+        conn = sqlite3.connect(self.db)
+        try:
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM learning_events").fetchone()[0], 1)
+        finally:
+            conn.close()
 
         self.assertEqual(
             LEDGER.main([
@@ -54,9 +58,11 @@ class SqliteLearningLedgerTest(unittest.TestCase):
             aggregate = json.loads(handle.readline())
         self.assertEqual(aggregate["metric_trends"], {})
 
-        manifest = self.project / ".learning-ledger" / "archives.jsonl"
-        self.assertTrue(manifest.exists())
-        self.assertIn("content_hash", manifest.read_text())
+        conn = sqlite3.connect(self.db)
+        try:
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM learning_archives").fetchone()[0], 1)
+        finally:
+            conn.close()
 
     def test_legacy_import_is_idempotent_and_drops_invalid_optional_link(self):
         legacy_dir = self.project / ".learning-ledger" / "raw"
@@ -72,8 +78,12 @@ class SqliteLearningLedgerTest(unittest.TestCase):
         args = ["import-legacy", "--project", str(self.project), str(source)]
         self.assertEqual(LEDGER.main(args), 0)
         self.assertEqual(LEDGER.main(args), 0)
-        self.assertTrue((self.project / ".learning-ledger" / "imports").exists())
-        self.assertGreaterEqual(len(LEDGER.load_file_events(self.project / ".learning-ledger")), 1)
+        conn = sqlite3.connect(self.db)
+        try:
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM learning_events").fetchone()[0], 1)
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM learning_archives").fetchone()[0], 1)
+        finally:
+            conn.close()
 
 
 if __name__ == "__main__":
