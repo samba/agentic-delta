@@ -53,9 +53,10 @@ or record the concrete missing input.
 
 In `complete workstream` mode, Backlog is never treated as an excluded source
 queue. Each iteration inventories its remaining tasks, dispatches bounded
-research/refinement work for eligible candidates, and reports candidates that
-are refined but waiting for Ready admission capacity. Completion requires the
-in-scope Backlog to be empty and all admitted work to reach a terminal state.
+research/refinement work for eligible candidates, even when Ready is at its
+soft WIP target. Any resulting Ready overage is exposed as downstream pressure
+and cleared by pull priority. Completion requires the in-scope Backlog to be
+empty and all admitted work to reach a terminal state.
 
 ## WIP and worker demand
 

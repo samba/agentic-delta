@@ -7,11 +7,15 @@ import argparse
 import contextlib
 import hashlib
 import json
+import os
 import re
 import sqlite3
+import stat
 import subprocess
 import sys
+import tempfile
 import time
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Iterator
 
@@ -151,10 +155,11 @@ def migrate_legacy_schema(conn: sqlite3.Connection, backup_path: Path | None) ->
     conn.commit()
 
 
-def migrate_legacy_rows(conn: sqlite3.Connection) -> None:
+def migrate_legacy_rows(conn: sqlite3.Connection) -> list[str]:
+    skipped_edges: list[str] = []
     tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
     if "legacy__intents" not in tables:
-        return
+        return skipped_edges
     with transaction(conn):
         conn.execute("""INSERT OR IGNORE INTO intents(id, intent_type, summary, state, closure, details_json, created_at, updated_at)
             SELECT id, COALESCE(kind, 'problem'), summary, COALESCE(state, 'captured'), closure,
@@ -176,7 +181,30 @@ def migrate_legacy_rows(conn: sqlite3.Connection) -> None:
         if "legacy__task_dependencies" in tables:
             old_cols = {row[1] for row in conn.execute("PRAGMA table_info(legacy__task_dependencies)")}
             dependency = "dependency" if "dependency" in old_cols else "dependency_id"
-            conn.execute(f"INSERT OR IGNORE INTO task_dependencies(task_id, dependency_id) SELECT task_id, {dependency} FROM legacy__task_dependencies")
+            edges = conn.execute(
+                f"SELECT task_id, {dependency} AS dependency_id "
+                "FROM legacy__task_dependencies ORDER BY task_id, dependency_id"
+            ).fetchall()
+            migrated_tasks = {row["id"] for row in conn.execute("SELECT id FROM tasks")}
+            for edge in edges:
+                task_id = str(edge["task_id"])
+                dependency_id = str(edge["dependency_id"])
+                reason = (
+                    "self-reference" if task_id == dependency_id else
+                    "missing-task" if task_id not in migrated_tasks else
+                    "missing-dependency" if dependency_id not in migrated_tasks else
+                    "duplicate" if conn.execute(
+                        "SELECT 1 FROM task_dependencies WHERE task_id=? AND dependency_id=?",
+                        (task_id, dependency_id),
+                    ).fetchone() else None
+                )
+                if reason is not None:
+                    skipped_edges.append(f"{task_id}->{dependency_id}: {reason}")
+                    continue
+                conn.execute(
+                    "INSERT INTO task_dependencies(task_id, dependency_id) VALUES (?, ?)",
+                    (task_id, dependency_id),
+                )
         if "legacy__task_events" in tables:
             conn.execute("""INSERT INTO task_events(task_id, event_type, actor, summary, payload_json, created_at)
                 SELECT task_id, event_type, 'legacy-migration', message, '{}', created_at
@@ -219,6 +247,7 @@ def migrate_legacy_rows(conn: sqlite3.Connection) -> None:
         conn.execute(f"DROP TABLE IF EXISTS {_quote_identifier(name)}")
     conn.execute("PRAGMA foreign_keys = ON")
     conn.commit()
+    return skipped_edges
 
 
 def migrate_assurance_contracts(conn: sqlite3.Connection) -> None:
@@ -247,14 +276,15 @@ def migrate_assurance_contracts(conn: sqlite3.Connection) -> None:
     conn.commit()
 
 
-def migrate_dependency_cascade(conn: sqlite3.Connection) -> None:
+def migrate_dependency_cascade(conn: sqlite3.Connection) -> list[str]:
     """Rebuild the edge table when an older schema retained dangling edges."""
     if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='task_dependencies'").fetchone() is None:
-        return
+        return []
     fk_rows = conn.execute("PRAGMA foreign_key_list(task_dependencies)").fetchall()
     dependency_fk = next((row for row in fk_rows if row[3] == "dependency_id"), None)
     if dependency_fk is not None and str(dependency_fk[6]).upper() == "CASCADE":
-        return
+        return []
+    skipped_edges: list[str] = []
     conn.commit()
     conn.execute("PRAGMA foreign_keys = OFF")
     try:
@@ -265,15 +295,36 @@ def migrate_dependency_cascade(conn: sqlite3.Connection) -> None:
             PRIMARY KEY (task_id, dependency_id),
             CHECK (task_id <> dependency_id)
         )""")
-        conn.execute("""INSERT INTO task_dependencies(task_id, dependency_id)
-                       SELECT task_id, dependency_id FROM legacy__task_dependencies_cascade""")
+        task_ids = {row[0] for row in conn.execute("SELECT id FROM tasks")}
+        seen: set[tuple[str, str]] = set()
+        for row in conn.execute(
+            "SELECT task_id, dependency_id FROM legacy__task_dependencies_cascade "
+            "ORDER BY task_id, dependency_id"
+        ):
+            task_id, dependency_id = str(row[0]), str(row[1])
+            edge = (task_id, dependency_id)
+            reason = (
+                "self-reference" if task_id == dependency_id else
+                "missing-task" if task_id not in task_ids else
+                "missing-dependency" if dependency_id not in task_ids else
+                "duplicate" if edge in seen else None
+            )
+            if reason is not None:
+                skipped_edges.append(f"{task_id}->{dependency_id}: {reason}")
+                continue
+            conn.execute(
+                "INSERT INTO task_dependencies(task_id, dependency_id) VALUES (?, ?)",
+                edge,
+            )
+            seen.add(edge)
         conn.execute("DROP TABLE legacy__task_dependencies_cascade")
         conn.commit()
     finally:
         conn.execute("PRAGMA foreign_keys = ON")
+    return skipped_edges
 
 
-def init_db(conn: sqlite3.Connection, schema_path: Path = DEFAULT_SCHEMA_PATH, legacy_backup: Path | None = None) -> None:
+def init_db(conn: sqlite3.Connection, schema_path: Path = DEFAULT_SCHEMA_PATH, legacy_backup: Path | None = None) -> list[str]:
     if not schema_path.is_file():
         fail(f"Missing schema: {schema_path}")
     migrate_legacy_schema(conn, legacy_backup)
@@ -297,9 +348,283 @@ def init_db(conn: sqlite3.Connection, schema_path: Path = DEFAULT_SCHEMA_PATH, l
                 conn.execute(f"DROP TRIGGER IF EXISTS {trigger}")
     with transaction(conn):
         conn.executescript(schema_path.read_text(encoding="utf-8"))
-    migrate_dependency_cascade(conn)
-    migrate_legacy_rows(conn)
+    skipped_edges = migrate_dependency_cascade(conn) + migrate_legacy_rows(conn)
     migrate_assurance_contracts(conn)
+    for edge in skipped_edges:
+        print(f"WARN skipped legacy dependency edge {edge}", file=sys.stderr)
+    return skipped_edges
+
+
+def database_requires_legacy_migration(db: Path) -> bool:
+    if not db.is_file():
+        return False
+    conn = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
+    try:
+        tables = {row[0] for row in conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='table'"
+        )}
+        if "tasks" not in tables:
+            return False
+        columns = {row[1] for row in conn.execute("PRAGMA table_info(tasks)")}
+        return "state_id" not in columns
+    finally:
+        conn.close()
+
+
+def legacy_dependency_report(db: Path) -> list[str]:
+    if not database_requires_legacy_migration(db):
+        return []
+    conn = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
+    conn.row_factory = sqlite3.Row
+    try:
+        tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        if "task_dependencies" not in tables or "tasks" not in tables:
+            return []
+        old_cols = {row[1] for row in conn.execute("PRAGMA table_info(task_dependencies)")}
+        dependency = "dependency" if "dependency" in old_cols else "dependency_id"
+        task_ids = {row[0] for row in conn.execute("SELECT id FROM tasks")}
+        seen: set[tuple[str, str]] = set()
+        skipped: list[str] = []
+        for row in conn.execute(
+            f"SELECT task_id, {dependency} AS dependency_id FROM task_dependencies "
+            "ORDER BY task_id, dependency_id"
+        ):
+            edge = (str(row["task_id"]), str(row["dependency_id"]))
+            reason = (
+                "self-reference" if edge[0] == edge[1] else
+                "missing-task" if edge[0] not in task_ids else
+                "missing-dependency" if edge[1] not in task_ids else
+                "duplicate" if edge in seen else None
+            )
+            if reason is not None:
+                skipped.append(f"{edge[0]}->{edge[1]}: {reason}")
+            else:
+                seen.add(edge)
+        return skipped
+    finally:
+        conn.close()
+
+
+def migration_check(db: Path) -> int:
+    for edge in legacy_dependency_report(db):
+        print(f"WARN skipped legacy dependency edge {edge}")
+    if not database_requires_legacy_migration(db):
+        print("PASS no legacy migration required")
+    return 0
+
+
+def open_initialized_database(db: Path, schema_path: Path) -> sqlite3.Connection:
+    if not database_requires_legacy_migration(db):
+        conn = connect(db)
+        init_db(conn, schema_path, db.with_name(db.stem + ".legacy.db"))
+        return conn
+
+    fd, staged_name = tempfile.mkstemp(prefix=f".{db.name}.migration-", dir=db.parent)
+    os.close(fd)
+    staged = Path(staged_name)
+    source = sqlite3.connect(db)
+    target = connect(staged)
+    try:
+        source.backup(target)
+        source.close()
+        init_db(target, schema_path, None)
+        integrity = target.execute("PRAGMA integrity_check").fetchone()[0]
+        foreign_keys = target.execute("PRAGMA foreign_key_check").fetchall()
+        if integrity != "ok":
+            raise RuntimeError(f"staged Kanban migration failed integrity check: {integrity}")
+        if foreign_keys:
+            raise RuntimeError(f"staged Kanban migration has foreign-key violations: {foreign_keys}")
+        target.close()
+        os.chmod(staged, stat.S_IMODE(db.stat().st_mode))
+        os.replace(staged, db)
+    except Exception:
+        source.close()
+        target.close()
+        staged.unlink(missing_ok=True)
+        raise
+    return connect(db)
+
+
+def learning_event_add(
+    conn: sqlite3.Connection,
+    event_type: str,
+    reason_summary: str,
+    context_track: str,
+    outcome: str | None,
+    payload_json: str,
+    redaction_state: str,
+    intent_id: str | None,
+    task_id: str | None,
+    run_id: str | None,
+    decision_id: str | None,
+    gate_id: str | None,
+    evidence_id: str | None,
+    reference_id: str | None,
+    attempt_id: str | None,
+    artifact_ref: str | None,
+    commit_ref: str | None,
+    reviewer_id: str | None,
+    occurred_at: int,
+) -> int:
+    with transaction(conn):
+        cursor = conn.execute(
+            """INSERT INTO learning_events(
+                occurred_at, event_type, context_track, outcome, reason_summary,
+                payload_json, redaction_state, intent_id, task_id, run_id,
+                decision_id, gate_id, evidence_id, reference_id, attempt_id,
+                artifact_ref, commit_ref, reviewer_id, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, unixepoch())""",
+            (occurred_at, event_type, context_track, outcome, reason_summary,
+             payload_json, redaction_state, intent_id, task_id, run_id,
+             decision_id, gate_id, evidence_id, reference_id, attempt_id,
+             artifact_ref, commit_ref, reviewer_id),
+        )
+        return int(cursor.lastrowid)
+
+
+def query_learning_events(
+    conn: sqlite3.Connection,
+    event_type: str | None,
+    context_track: str | None,
+    outcome: str | None,
+    task_id: str | None,
+    since: int | None,
+    until: int | None,
+    limit: int | None,
+) -> list[dict[str, Any]]:
+    clauses: list[str] = []
+    values: list[Any] = []
+    for column, value in (
+        ("event_type", event_type), ("context_track", context_track),
+        ("outcome", outcome), ("task_id", task_id),
+    ):
+        if value is not None:
+            clauses.append(f"{column}=?")
+            values.append(value)
+    if since is not None:
+        clauses.append("occurred_at>=?")
+        values.append(since)
+    if until is not None:
+        clauses.append("occurred_at<=?")
+        values.append(until)
+    where = " WHERE " + " AND ".join(clauses) if clauses else ""
+    limit_sql = " LIMIT ?" if limit is not None else ""
+    if limit is not None:
+        values.append(limit)
+    rows = conn.execute(
+        "SELECT * FROM learning_events" + where +
+        " ORDER BY occurred_at, id" + limit_sql,
+        values,
+    ).fetchall()
+    events: list[dict[str, Any]] = []
+    for row in rows:
+        event = dict(row)
+        payload = loads(event.pop("payload_json"), {}) or {}
+        event.update(payload)
+        event.update({
+            "event_id": row["id"],
+            "ts_utc": datetime.fromtimestamp(row["occurred_at"], UTC).isoformat().replace("+00:00", "Z"),
+            "event_type": row["event_type"],
+            "context_track": row["context_track"],
+            "reason_summary": row["reason_summary"],
+            "outcome_tag": row["outcome"],
+        })
+        for key in (
+            "intent_id", "task_id", "run_id", "decision_id", "gate_id",
+            "evidence_id", "reference_id", "attempt_id", "artifact_ref",
+            "commit_ref", "reviewer_id",
+        ):
+            if row[key] is not None:
+                event[key] = row[key]
+        events.append(event)
+    return events
+
+
+def query_metric_snapshots(
+    conn: sqlite3.Connection, since: int | None = None, until: int | None = None
+) -> list[dict[str, Any]]:
+    clauses: list[str] = []
+    values: list[Any] = []
+    if since is not None:
+        clauses.append("measured_at>=?")
+        values.append(since)
+    if until is not None:
+        clauses.append("measured_at<=?")
+        values.append(until)
+    where = " WHERE " + " AND ".join(clauses) if clauses else ""
+    return [dict(row) for row in conn.execute(
+        "SELECT metric_name, metric_value, unit, derivation_version, measured_at "
+        "FROM learning_metric_snapshots" + where + " ORDER BY measured_at, id", values
+    ).fetchall()]
+
+
+def learning_archive_hash_exists(conn: sqlite3.Connection, content_hash: str) -> bool:
+    return conn.execute(
+        "SELECT 1 FROM learning_archives WHERE content_hash=?", (content_hash,)
+    ).fetchone() is not None
+
+
+def learning_archive_add(
+    conn: sqlite3.Connection,
+    first_event_id: int | None,
+    last_event_id: int | None,
+    event_count: int,
+    artifact: str,
+    content_hash: str,
+    schema_version: str,
+    preserved_signal: str,
+    dropped_detail: str,
+) -> None:
+    with transaction(conn):
+        conn.execute(
+            """INSERT OR IGNORE INTO learning_archives(
+                first_event_id, last_event_id, event_count, artifact,
+                content_hash, schema_version, preserved_signal, dropped_detail,
+                created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, unixepoch())""",
+            (first_event_id, last_event_id, event_count, artifact, content_hash,
+             schema_version, preserved_signal, dropped_detail),
+        )
+
+
+def learning_event_import(
+    conn: sqlite3.Connection,
+    records: list[dict[str, Any]],
+    source: str,
+    content_hash: str,
+) -> None:
+    with transaction(conn):
+        if learning_archive_hash_exists(conn, content_hash):
+            return
+        first_id = None
+        last_id = None
+        for record in records:
+            cursor = conn.execute(
+                """INSERT INTO learning_events(
+                    occurred_at, event_type, context_track, outcome, reason_summary,
+                    payload_json, redaction_state, intent_id, task_id, run_id,
+                    decision_id, gate_id, evidence_id, reference_id, attempt_id,
+                    artifact_ref, commit_ref, reviewer_id, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, unixepoch())""",
+                (record["occurred_at"], record["event_type"], record["context_track"],
+                 record.get("outcome"), record["reason_summary"], record["payload_json"],
+                 "redacted", record.get("intent_id"), record.get("task_id"),
+                 record.get("run_id"), record.get("decision_id"), record.get("gate_id"),
+                 record.get("evidence_id"), record.get("reference_id"),
+                 record.get("attempt_id"), record.get("artifact_ref"),
+                 record.get("commit_ref"), record.get("reviewer_id")),
+            )
+            first_id = cursor.lastrowid if first_id is None else first_id
+            last_id = cursor.lastrowid
+        conn.execute(
+            """INSERT INTO learning_archives(
+                first_event_id, last_event_id, event_count, artifact,
+                content_hash, schema_version, preserved_signal, dropped_detail,
+                created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, unixepoch())""",
+            (first_id, last_id, len(records), source, content_hash, "1",
+             "imported legacy event fields", "none"),
+        )
 
 
 def require_task(conn: sqlite3.Connection, task_id: str) -> sqlite3.Row:
@@ -1577,6 +1902,10 @@ def build_parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("init")
     sub.add_parser("validate")
+    p_migrate = sub.add_parser("migrate")
+    migrate = p_migrate.add_subparsers(dest="migrate_command", required=True)
+    migrate.add_parser("check")
+    migrate.add_parser("repair")
     p_status = sub.add_parser("status")
     p_status.add_argument("--json", action="store_true", dest="as_json")
     p_state = sub.add_parser("state"); state = p_state.add_subparsers(dest="state_command", required=True)
@@ -1617,6 +1946,8 @@ def build_parser() -> argparse.ArgumentParser:
 
 def dispatch(args: argparse.Namespace, conn: sqlite3.Connection) -> int:
     if args.command == "init":
+        return 0
+    if args.command == "migrate":
         return 0
     if args.command == "validate":
         validate(conn); return 0
@@ -1691,9 +2022,10 @@ def dispatch(args: argparse.Namespace, conn: sqlite3.Connection) -> int:
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
-    conn = connect(args.db)
+    if args.command == "migrate" and args.migrate_command == "check":
+        return migration_check(args.db)
+    conn = open_initialized_database(args.db, args.schema)
     try:
-        init_db(conn, args.schema, args.db.with_name(args.db.stem + ".legacy.db"))
         try:
             return dispatch(args, conn)
         except sqlite3.IntegrityError as exc:

@@ -161,6 +161,62 @@ CREATE TABLE IF NOT EXISTS evidence (
     created_at INTEGER NOT NULL
 );
 
+-- Learning events are append-only observations owned by Kanban.  The ledger
+-- skill queries and exports these records; it is not a second event store.
+CREATE TABLE IF NOT EXISTS learning_events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    occurred_at INTEGER NOT NULL,
+    event_type TEXT NOT NULL,
+    context_track TEXT NOT NULL,
+    outcome TEXT,
+    reason_summary TEXT NOT NULL,
+    payload_json TEXT NOT NULL DEFAULT '{}',
+    redaction_state TEXT NOT NULL DEFAULT 'redacted',
+    intent_id TEXT,
+    task_id TEXT,
+    run_id TEXT,
+    decision_id TEXT,
+    gate_id TEXT,
+    evidence_id TEXT,
+    reference_id TEXT,
+    attempt_id TEXT,
+    artifact_ref TEXT,
+    commit_ref TEXT,
+    reviewer_id TEXT,
+    created_at INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS learning_events_time_idx
+    ON learning_events(occurred_at, id);
+CREATE INDEX IF NOT EXISTS learning_events_track_type_idx
+    ON learning_events(context_track, event_type, occurred_at);
+
+CREATE TABLE IF NOT EXISTS learning_metric_snapshots (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    metric_name TEXT NOT NULL,
+    metric_value REAL NOT NULL,
+    unit TEXT NOT NULL,
+    derivation_version TEXT NOT NULL,
+    measured_at INTEGER NOT NULL,
+    created_at INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS learning_metrics_time_idx
+    ON learning_metric_snapshots(measured_at, id);
+
+CREATE TABLE IF NOT EXISTS learning_archives (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    first_event_id INTEGER,
+    last_event_id INTEGER,
+    event_count INTEGER NOT NULL CHECK (event_count >= 0),
+    artifact TEXT NOT NULL,
+    content_hash TEXT NOT NULL UNIQUE,
+    schema_version TEXT NOT NULL,
+    preserved_signal TEXT NOT NULL,
+    dropped_detail TEXT NOT NULL,
+    created_at INTEGER NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS guidance (
     id TEXT NOT NULL,
     version INTEGER NOT NULL CHECK (version > 0),

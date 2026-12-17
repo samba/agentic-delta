@@ -11,8 +11,8 @@ control checks, evidence, guidance, task events, and short-lived pull capacity.
 It does not persist worker runs or attempt histories.
 
 Use `scripts/kanban.py` for all Kanban state changes. Do not edit the SQLite
-database directly. The autonomous-workstream skill owns live worker sessions,
-worker reuse, scheduling, queue draining, and recovery decisions.
+database directly. A coordinating runtime owns live worker sessions, worker
+reuse, scheduling, queue draining, and recovery decisions.
 
 Kanban does not verify runtime worker liveness or own dispatch handshakes. The
 supervisor and selected runtime adapter own live supervisor/worker identities,
@@ -107,7 +107,18 @@ selection is an explicit precursor to bespoke implementation. Research
 maintained candidate libraries first and compare capability fit, compatibility,
 integration cost, license, provenance, security, and replacement risk. Record
 the selected library and rationale, or record why no candidate is suitable,
-before refining implementation work into `Ready`.
+  before refining implementation work into `Ready`.
+
+## Capability allocation metadata
+
+Kanban may persist task-level allocation metadata, but it does not choose a
+provider, model, or swarm topology. For delegated work, the task contract may
+record `required_capability_tier` (`T0`–`T3`), `reasoning_effort`, specialist
+roles, parallelism, escalation triggers, verification requirements, bounded
+output, and an economics rationale. A coordinating runtime maps that durable
+contract to available workers. The required tier is a floor; cost pressure or
+worker availability alone does not justify a downgrade. Any escalation or
+downgrade must be recorded with its evidence and realized outcome.
 
 ## Operating sequence
 
@@ -134,23 +145,18 @@ before refining implementation work into `Ready`.
 8. Move work into a terminal state only after the review-to-terminal process
    satisfies that state’s required checks and evidence.
 9. Re-evaluate the queues after every completion, review result, rework, or
-   capacity release; continue until no pullable work remains.
+   capacity release. A coordinating runtime may wait when no pullable work
+   remains, but must continue auditing while any nonterminal or Backlog task
+   remains.
 
-The supervisor periodically walks the board using `status --json`, but every
-walk first probes the live supervisor and registered workers through the runtime
-adapter. Kanban state alone cannot establish runtime liveness. A dead or
-unresolved worker must not be counted as active, and a completed supervisor
-with nonterminal work must trigger rollover before the walk returns.
-The walk
-focuses on the active work path—Ready, Active, and Review or their configured
-state-policy equivalents—and excludes Backlog and terminal states. It exposes
-occupancy, WIP limit, fullness, and overage for each walked state. Resolve
-overage and actionable downstream work before pulling more work. When Ready is
-below its finite WIP limit, dispatch bounded, research-capable refinement
-workers to replenish Ready from the most valuable eligible Backlog candidates,
-subject to the current pull path and refinement capacity. The low-cost
-supervisor detects and dispatches this work; it does not perform the research or
-refinement itself.
+The coordinating runtime may walk the board using `status --json` and may
+probe live workers through its runtime channel. Kanban state alone cannot
+establish runtime liveness. A board audit must account for all configured
+states, including Backlog and terminal states; the runtime may focus
+prioritization on active states while still inspecting Backlog for
+replenishment, dependency release, and completion. Occupancy, WIP limit,
+fullness, and overage are durable flow facts; worker liveness and dispatch
+remain runtime concerns.
 
 For a continuation request, report each active stage's live worker count and
 durable queue pressure separately: queued and pullable tasks, WIP occupancy and
@@ -158,37 +164,33 @@ overage, oldest queued age, and hunger for eligible predecessor work. A hungry
 stage pulls from its predecessor after exit criteria are met; a full stage
 prioritizes clearing its own pressure instead of admitting more upstream work.
 
-`complete workstream` is the completion mandate for an in-scope project
-objective. It keeps a recurrent supervisor loop across all non-terminal states,
-reports every iteration, and does not stop merely because no task is currently
-pullable. It stops only at terminal completion, explicit user stop, or an
-authority/safety condition that prevents further work.
-Backlog is included as an active refinement queue: every iteration inventories
-remaining Backlog work, dispatches research-capable refinement workers, and
-continues the Backlog → Ready → Active → Review → terminal progression until
-the in-scope Backlog is drained.
+Completion-oriented runtimes must keep a recurrent loop across all non-terminal
+states, including Backlog, and must not stop merely because no task is
+currently pullable. The runtime owns the completion predicate, including the
+requirement that Backlog is drained and all required checks, evidence, and
+handoffs are complete.
 
 An execution request is not complete when `Ready=0`, when one worker finishes,
-or when the foreground turn is ending. Before stopping, run a final scheduling
-pass that accounts for Backlog tasks whose dependencies and entry requirements
-are now satisfied, every actionable review item, and every recoverable stale or
-failed worker. If autonomous continuation was requested, verify that a
-detached supervisor job was actually accepted by the selected runtime;
-otherwise keep working in the foreground or clearly report that continuation is
-not active. A claimed “long-lived supervisor” without a live runtime job is
-not autonomous execution.
+or when the foreground turn is ending. Before stopping, the coordinating
+runtime must run a final scheduling pass that accounts for Backlog tasks whose
+dependencies and entry requirements are now satisfied, every actionable review
+item, and every recoverable stale or failed worker.
+
+Reaching any apparent completion gate requires a fresh board read. If any
+in-scope Backlog task remains, the coordinating runtime must arrange refinement
+before terminal completion. Do not terminate because no task is pullable at
+that instant or because Ready is at its soft WIP target. Completion requires
+zero Backlog tasks and every task in a configured terminal state after the
+fresh read.
 
 When a worker is recoverable but cannot continue, use `task requeue` with a
 truthful reason and the appropriate predecessor state. Do not use Review as a
 generic holding state, and do not invent a blocked status for full capacity.
 
-For autonomous execution, read `references/pull-flow.md` and load the
-`autonomous-workstream` skill. Use one long-lived supervisor and dynamic lanes;
-do not launch one worker per review criterion by default. Compatible review
-criteria should be serially consumed by a reusable specialist worker.
-If the selected runtime supports detached jobs, the autonomous skill may use
-its runtime adapter, but Kanban leases, task claims, evidence, and review
-independence remain authoritative.
+The coordinating runtime should read `references/pull-flow.md` before
+dispatching work. It should reuse compatible review workers serially, avoid one
+worker per review criterion by default, and preserve Kanban leases, task claims,
+evidence, and review independence as authoritative durable facts.
 
 ## Interaction modes
 
@@ -198,8 +200,8 @@ Distinguish the requested operating mode before changing state:
 - **planning/refinement:** clarify, research, split, prioritize, and prepare
   work; do not implement;
 - **execution:** pull, dispatch, implement, review, validate, and continue
-  until no pullable work remains or an explicit authority, dependency, or
-  external condition prevents progress.
+  until the runtime's completion gate is satisfied or an explicit authority,
+  dependency, external, or user stop condition prevents further progress.
 
 Do not treat a completed slice as completion of an execution request.
 
@@ -209,6 +211,36 @@ Task purge is explicit and destructive, even though associated task records
 are cascaded. Before purging a task, confirm that it is terminal, required
 checks and evidence are complete, task events have been reviewed, and no
 follow-up, validation debt, or residual-risk decision still depends on it.
+
+## Legacy migration and repair
+
+Opening a legacy Kanban database may invoke schema and data migration. Treat
+that migration as a durable state change even when the requested command is
+otherwise read-only. The migration contract is:
+
+- preflight legacy references before changing the database;
+- preserve every valid dependency edge;
+- skip orphaned, self-referential, duplicate, or otherwise invalid edges
+  without weakening foreign-key enforcement;
+- report every skipped edge deterministically, including its source row or
+  endpoint identifiers and the reason it was skipped;
+- complete schema changes, row migration, validation, and legacy cleanup as
+  one atomic operation, or leave the original database untouched on failure;
+- never require an agent to repair migration state with direct SQL.
+
+The preferred implementation migrates into a temporary database, validates
+the result, and atomically replaces the original only after success. An
+in-place implementation is acceptable only if its transaction boundary also
+covers schema changes, migrated rows, validation, and cleanup. Toggling
+`PRAGMA foreign_keys` to make invalid legacy data insertable is not a repair
+strategy.
+
+Migration diagnostics must be available through the public helper, with a
+read-only check mode and a repair mode when repair is needed. After migration,
+`status`, `intent list`, and `validate` must work without direct database
+access. Add regression fixtures for valid edges, missing endpoints,
+self-edges, duplicates, and injected migration failure; verify that failed
+migrations leave the source database unchanged.
 
 ## Commands
 

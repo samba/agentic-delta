@@ -1,13 +1,31 @@
 # Kanban Helper Commands
 
 The helper owns durable Kanban state. Worker sessions, heartbeats, and run
-history remain in the live autonomous-workstream runtime.
+history remain in the live coordinating runtime.
 
 All commands use:
 
 ```bash
 python3 skills/kanban/scripts/kanban.py --db .kanban/kanban.db <command>
 ```
+
+## Migration diagnostics
+
+Commands that open a legacy database must not silently leave a partially
+migrated database. The helper must provide a public migration interface for
+inspecting or repairing legacy state; agents must not edit SQLite directly:
+
+```bash
+# Required interface:
+migrate check
+migrate repair
+```
+
+`migrate --check` is read-only and reports orphaned or otherwise invalid
+dependency edges deterministically. Repair preserves valid edges, reports
+skipped edges with their identifiers and reasons, and is atomic: on failure,
+the original database remains unchanged. After repair, run `status`, `intent
+list`, and `validate`.
 
 ## Intents
 
