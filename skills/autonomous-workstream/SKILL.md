@@ -1,6 +1,6 @@
 ---
 name: autonomous-workstream
-description: Use when a well-defined Kanban objective should continue executing through detached background workers while the foreground conversation remains available for decisions, status, and monitoring.
+description: Use when a well-defined Kanban objective should continue executing through a foreground supervisor loop with specialist workers while the conversation remains available for decisions, status, and monitoring.
 ---
 
 # Autonomous Workstream
@@ -8,10 +8,10 @@ description: Use when a well-defined Kanban objective should continue executing 
 This skill supplies the live supervisor and worker runtime for Kanban. It does
 not create a second durable workflow database. The Kanban helper persists
 intents, tasks, task states, dependencies, checks, evidence, events, guidance,
-references, and pull capacity. The supervisor is a long-lived live process,
+references, and pull capacity. The supervisor is a foreground loop or session,
 not a durable Kanban object. Worker sessions, heartbeats, attempts, and
-checkpoints are ephemeral runtime state; replacement reconstructs work from
-the durable task record and live repository state.
+checkpoints are ephemeral runtime state; worker recovery reconstructs work
+from the durable task record and live repository state.
 
 For live progress, lease renewal, timeout, and recovery messaging, read
 `kanban/references/coordination-protocol.md`.
@@ -20,13 +20,22 @@ Before scheduling or dispatching, read `kanban/references/pull-flow.md` for
 the canonical pull, prioritization, WIP, backpressure, and worker-demand
 contract. Do not reconstruct that contract from memory or from CLI help.
 
-When the selected agent platform offers detached jobs or background sessions,
-also read `references/runtime-adapters.md`. Use the platform adapter for
-dispatch and monitoring; retain the same Kanban lease and worker contracts.
+When a task comes from a feature-evolution plan, also read
+`feature-evolution/references/model-economics.md`. Its capability and
+verification contract is the task's durable allocation floor.
 
 ## Role topology
 
-Use one long-lived supervisor process or session plus dynamic specialist lanes:
+Use one foreground supervisor loop or session plus dynamic specialist lanes.
+For `continue autonomous workstream`, the foreground agent itself is the
+supervisor loop and remains in the main thread until the user interrupts it or
+the termination gate is satisfied:
+
+The foreground supervisor may delegate expert review, assurance, refinement,
+validation, and implementation to workers running asynchronously in background worker sessions or jobs. Those workers are subordinate to the foreground
+supervisor: the supervisor owns their briefings, leases, polling, recovery,
+and acceptance of results. Only worker execution may be delegated; the
+supervisor, scheduling loop, and termination decision remain in the foreground.
 
 - a supervisor monitors task states, review queues, pull leases, WIP, and
   backpressure, and continuously schedules the next action;
@@ -83,30 +92,94 @@ complexity tier, required reasoning level, specialist role if any, and the
 condition that would justify escalation. Do not silently assign the maximum
 model or reasoning level to every worker.
 
-Prefer a platform-native detached job when it supports the required briefing,
-status, follow-up, cancellation, and artifact handoff operations. Do not
-assume that a detached job is a persistent server, shared workspace, or
-surviving process; use only the lifetime and isolation guarantees documented by
-the adapter.
+### Allocation guardrails
+
+For plan-backed work, consume the task's declared capability tier, reasoning
+effort, specialist role, parallelism, escalation triggers, verification
+requirements, bounded output, and economics rationale. The declared tier is a
+floor. Do not downgrade it because a cheaper model is available, the queue is
+busy, or a worker is idle. Downgrade only when the task has become less
+ambiguous or consequential, its acceptance and verification contract are
+unchanged, and the supervisor records evidence for the change.
+
+Escalate only on a declared trigger: ambiguous requirements, contradictory
+evidence, failed validation, repeated rework, a newly discovered dependency,
+reviewer disagreement, or security, migration, safety, or operational risk
+beyond the current tier. Escalate the smallest affected worker or slice, not
+the entire workstream. Worker count and model capability are separate: add
+workers only for independent declared work units with an aggregation contract.
+
+Evaluate routing by first-pass acceptance, validation/review failure, rework,
+escalation, latency, coordination overhead, and cost per accepted task. A
+stronger worker is justified when its expected reduction in rework or defect
+escape exceeds its added cost; a cheaper worker is justified only when it has
+passed the task-class verification contract.
 
 ## Queue-draining loop
 
-### Continuation shorthand
+### Foreground continuation command
 
-Treat `continue workstream` (or the shorter `continue`) as an execution
-request to resume autonomous queue draining. It means: establish or verify the
-supervisor, walk the active board, and dispatch the bounded workers needed for
-research/refinement of eligible Backlog work, implementation of pullable Ready
-work, and assurance/control review of Review work. It is not a status-only
-request and does not require the user to name each worker lane.
+Treat `continue autonomous workstream` as a completion-oriented execution
+request that instantiates a recurrent loop in the main thread. `complete
+workstream`, `run to completion`, `continue workstream`, and `continue` are
+compatibility aliases. The foreground agent polls active workers and the board
+every 10–30 seconds, evaluates completed work, and schedules the next bounded
+action; it must not return merely because one pass, one worker, or one queue
+finishes.
 
-On this command, continue scheduling after each completion, review result,
-rework result, lease release, or supervisor wake until no unblocked pullable
-work remains or an explicit authority, dependency, environment, or user stop
-condition applies. Respect task worker-demand contracts, keep implementation
-separate from assurance/control, and reuse compatible review workers serially.
-If detached continuation was requested but cannot be verified, report
-foreground-only operation rather than claiming that background work is active.
+The command may include a topical scope constraint, for example:
+`continue the autonomous workstream on all security-related tasks and plans`.
+The scope is exclusive for that loop: include only matching tasks, intents,
+plans, documents, dependencies, reviews, and derived work; defer unrelated
+work without changing its state. Report the active scope, excluded work, and
+any in-scope dependency on excluded work. If the scope is ambiguous, ask the
+user before dispatching work.
+
+Every loop iteration must walk the active board and audit both the Kanban
+board and the design or
+plan documents in the repository. Determine completion, work in progress,
+gaps, dependencies, validation debt, and whether the implementation still
+matches the tracked plan. Use only relevant installed expert skills for the
+audit and record their applicability, findings, recommendations, and open
+questions. When a tracked feature or capability plan is in scope, follow
+`feature-evolution`, including its implementation-record and documentation
+closure requirements.
+
+After the audit, schedule work by this strict priority:
+
+1. If review findings require rework, dispatch implementation workers for
+   those findings first. Keep affected tasks as the primary focus until the
+   rework is complete and a subsequent independent review finds no remaining
+   quality, security, or operational concern.
+2. If Review has actionable pressure, dispatch qualified assurance/control
+   workers for queued reviews, reusing compatible reviewers serially where safe.
+3. When no blocking review rework remains and downstream capacity exists,
+   dispatch an implementation worker for the highest-priority pullable Ready
+   task.
+4. When Ready is below its target capacity, dispatch a research-capable
+   refinement worker using relevant expert skills for an eligible Backlog task.
+   Refinement must define acceptance, validation, dependencies, risks, and
+   assurance needs. Run an adversarial review before promoting it to Ready;
+   unresolved material gaps keep it in refinement.
+
+After every worker completion, review result, rework result, validation result,
+capacity release, or meaningful document change, immediately re-audit the
+board and the plan/design-derived work queue and apply the same priority order.
+Workers proceed with a clearly recommended disposition for implementation or
+design choices; catalogue those decisions for post-work review. Stop and wait
+for the user only when all remaining work is blocked by unresolved questions
+that lack a recommended disposition, or when the user manually interrupts.
+
+This command is not a status-only request. The foreground loop is the
+authoritative supervisor and owns scheduling until the user interrupts it, an
+authority/safety condition prohibits further work, or the completion gate is
+satisfied. No pullable work is a wait, recovery, replenishment, or dependency
+wake condition, never a completion result.
+
+Respect task worker-demand contracts, keep implementation separate from
+assurance/control, and reuse compatible review workers serially. The loop must
+report foreground supervision and its next polling wake; it must never imply
+that the supervisor continues outside the main thread.
 Every response to this command includes a compact per-stage flow report for
 each configured active stage: active worker count, live claimed count, queued
 task count, pullable count, WIP limit and occupancy/overage, oldest queued age, pressure, and
@@ -114,12 +187,10 @@ whether the stage is hungry for upstream work. Worker counts come from live
 runtime state; task counts and WIP come from Kanban. Do not infer worker count
 from task count or WIP.
 
-### Completion command
+### Completion scope and gate
 
-Treat `complete workstream` (also `run to completion`) as a completion mandate,
-not an ordinary continuation request. Establish a persistent supervisor when
-the platform supports it, capture the in-scope project/objective, and run a
-recurrent scheduling loop until every in-scope task is in a configured terminal
+Capture the in-scope
+project/objective, and continue until every in-scope task is in a configured terminal
 state (normally `Done`). The loop must include Backlog, Ready, Active, Review,
 custom intermediate states, and rework; it must not stop because one queue is
 empty, one worker finished, or no task is immediately pullable.
@@ -128,9 +199,39 @@ Backlog is an active refinement queue in this mode: each iteration inventories
 the remaining Backlog, selects eligible candidates, and dispatches
 research-capable refinement workers to execute the Backlog → Ready process,
 including assurance-plan synthesis before Ready admission.
+Every completion iteration must also inventory every in-scope Backlog task.
+Terminal completion requires zero Backlog tasks.
 The mandate is not satisfied while an in-scope task remains in Backlog merely
 because Ready is temporarily full; the task may wait for admission capacity,
 but its refinement demand and next wake must remain visible.
+
+### Mandatory completion-gate recheck
+
+Whenever the supervisor believes it has reached a completion gate—including
+after a worker finishes, a queue becomes empty, or a pass finds no currently
+pullable task—it must re-read the board before reporting completion. In
+completion mode it must:
+
+1. enumerate every in-scope non-terminal task, including all Backlog tasks;
+2. if any Backlog task remains, dispatch or resume bounded research/refinement
+   work for the next eligible candidates, regardless of whether Ready is at
+   its soft WIP target;
+3. repeat the full Ready → Active → Review → terminal scheduling pass after
+   refinement completes, rework occurs, or capacity changes; and
+4. verify that the Ready, Active, and Review queues are drained; all review
+   findings are resolved; every in-scope task is marked Done; and all workers
+   have reached terminal state;
+5. audit every in-scope design or plan document and verify that it is fully
+   updated to match the implementation, with feature-evolution implementation
+   records, validation evidence, risks, and completion summaries where
+   applicable;
+6. assert terminal completion only after the refreshed board and document
+   audit satisfy all preceding conditions.
+
+An empty pullable set is therefore a wait/replenishment condition, never a
+completion result, while Backlog work remains. A Ready overage is reported and
+cleared through downstream pull priority; it is not permission to leave
+eligible Backlog work unrefined.
 
 Each iteration must produce a progress report before the next wait or dispatch.
 The report includes the iteration number and time, supervisor identity and
@@ -141,75 +242,44 @@ the supervisor reports why, retains the loop, and schedules the next
 replenishment, recovery, capability retry, or dependency wake; it must not
 return control to the user merely to be prompted again. It must not return control to the user simply because a cycle is waiting.
 
-The completion loop may stop only when all in-scope tasks are terminal, the
-user explicitly stops it, or an authority/safety condition makes further work
-impermissible. A dependency, environment, or external capability blocker is a
-reported condition for continued monitoring, not completion. If detached
-supervision cannot be verified, report that the completion mandate cannot
-continue beyond the foreground runtime rather than claiming autonomous
+The completion loop may stop only when the user explicitly stops it, an
+authority/safety condition makes further work impermissible, or the complete
+conjunctive gate is satisfied: all in-scope tasks are terminal; Backlog,
+Ready, Active, and Review are drained; all review findings, checks, and
+evidence are resolved; required plan/design documents match the implementation;
+and no worker remains active. Worker inactivity is a gate condition, never an
+independent termination trigger. A dependency, environment, or external
+capability blocker is a reported condition for continued monitoring, not
 completion.
-
-### Supervisor rollover
-
-A supervisor runtime ending is a checkpoint, not completion. In completion
-mode, classify each supervisor runtime as one of:
-
-- `live`: actively monitoring and scheduling;
-- `checkpointed`: ended while nonterminal work remains and a replacement
-  handoff is ready; or
-- `terminal`: every in-scope task is in a configured terminal state.
-
-When a supervisor reaches `checkpointed`, inventory the board and start or
-resume exactly one replacement supervisor before returning control to the user.
-The replacement inherits the same logical workstream identity and a compact
-handoff containing the objective, scope, board counts, completed transitions,
-active worker bindings, blockers, suppressed lanes, last meaningful progress,
-and next action. A bounded worker batch, context limit, timeout, or clean
-runtime exit never satisfies `run to completion` while nonterminal work remains.
-
-The replacement must acknowledge that it is live and report its next wake or
-dispatch before the foreground response claims continuation. If replacement
-cannot be verified, continue the scheduling loop in the foreground when the
-current runtime permits; otherwise report the precise loss of autonomous
-continuation and the remaining work. Never report a resumable handoff as if it
-were active background execution.
 
 ### Liveness-probed status and board walks
 
 `work status` and `walk the board` are runtime reconciliation operations, not
 cached Kanban reads. Every invocation and every recurrent loop iteration must
-probe the supervisor and every registered worker through the runtime adapter
-before reporting counts, active work, queue pressure, or background
-continuation, and must include the probe result in the report.
+probe every registered worker through the live worker channel before reporting
+counts, active work, or queue pressure, and must include the probe result in
+the report. The supervisor is the current foreground loop, so its liveness is
+established by the active main-thread iteration.
 
-The coordinator must count a supervisor or worker as active only when the probe
-confirms its identity and current liveness. A missing, stale, dead, or
-contradictory response is reported as unresolved and triggers same-pass
-recovery: fence or release the affected worker, recover its task, or initiate
-supervisor replacement. A dead worker must not keep its task represented as
-actively progressing, and a completed supervisor must not be reported as live.
+The coordinator must count a worker as active only when the probe confirms its
+identity and current liveness. A missing, stale, dead, or contradictory
+response is reported as unresolved and triggers same-pass recovery: fence or
+release the affected worker or recover its task. A dead worker must not keep
+its task represented as actively progressing.
 
-The same pass must distinguish `live`, `awaiting_progress`, `dead`,
-`replacement_pending`, and `terminal` runtime states. If a supervisor is
-`checkpointed` while nonterminal work remains, `walk the board` must perform
-the rollover before scheduling new work or returning its result. If no live
-supervisor or worker can be verified, report the resulting foreground-only or
-unresolved mode explicitly rather than inferring liveness from Kanban events,
-claims, worker counts, or a prior submission ID.
+The same pass must distinguish worker states `live`, `awaiting_progress`,
+`dead`, and `terminal`. An unresolved worker is reported explicitly rather than
+inferred from Kanban events, claims, worker counts, or a prior submission ID.
 
 Before dispatching the first worker for an execution request, establish the
-supervisor lifetime. If background continuation is requested, submit and
-verify one detached supervisor job through the runtime adapter; retain its job
-identity and task/lease scope in the foreground handoff. If the adapter cannot
-provide a live detached job, continue the loop in the foreground and say so;
-do not imply that work will continue after the turn ends.
+foreground supervisor lifetime. For `continue autonomous workstream`, retain
+the loop in the main thread and poll it every 10–30 seconds.
 
 Every supervisor wake performs a queue-drain scheduling pass:
 
-1. walk the board with `status --json`; ordinary continuation may focus on
-   Ready, Active, Review, or their configured policy equivalents, but
-   `complete workstream` must also inventory every in-scope Backlog task and
-   terminal-state count on every iteration;
+1. walk the board with `status --json` and audit the repository's design or
+   plan documents; every continuation command must inventory Backlog, Ready,
+   Active, Review, terminal-state counts, document gaps, and plan-derived work;
 2. refresh active pull-capacity leases and expose each walked state's occupancy,
    WIP limit, fullness, and overage;
 3. prioritize clearing WIP overage and actionable downstream work;
@@ -252,15 +322,15 @@ and existing patterns, and record the rationale before moving the task to
 Ready.
 
 Each supervisor wake reports a compact live snapshot containing the supervisor
-identity, supervision mode (`foreground` or `detached`), next wake, the
+identity, supervision mode (`foreground`), next wake, the
 per-stage flow report, available lease capacity, review liveness and progress,
 WIP overage, and the dispatch, recovery, replenishment, or session-cleanup
-action taken. If detached persistence is unavailable, report foreground-only
-operation explicitly.
+action taken.
 
-Continue until no unblocked pullable work remains, or work is permission-gated,
-manually reserved, externally blocked, or explicitly deferred. Completion of a
-single slice is a scheduling event, not a reason to stop.
+No unblocked pullable work, permission gating, manual reservation, external
+blocking, or explicit deferral retains the foreground loop until the next
+replenishment, recovery, capability, dependency, or user event. Completion of
+a single slice is a scheduling event, not a reason to stop.
 
 An external-capability failure is a live scheduling suppression, not a new
 Kanban status: leave the task in `Ready`, retain the blocker and environment fingerprint
@@ -268,11 +338,9 @@ in supervisor memory, and retry only after the capability changes or
 a fresh session re-tests it. Do not repeatedly requeue the same unavailable
 task.
 
-The supervisor may stop only after a final pass confirms all of the following:
-no actionable review/validation item remains, no recoverable stale worker
-remains, no dependency-unblocked candidate is stranded in Backlog, Ready, or
-an entry state, and no detached worker or supervisor job is still active. An
-empty Ready queue alone is never a completion signal.
+The supervisor may stop only after a final pass confirms the complete
+conjunctive completion gate above. An empty Ready queue or an empty worker set
+alone is never a completion signal.
 
 ## Pull and backpressure
 
@@ -371,5 +439,5 @@ justify a heartbeat table or persisted run record.
 Before acting, classify the foreground request as status, planning/refinement,
 or execution. Status is read-only. Planning/refinement may prepare work but
 does not implement it. Execution continues through implementation, review,
-validation, and rework until no pullable work remains or an explicit stopping
+validation, and rework until the completion gate or an explicit stopping
 condition applies.

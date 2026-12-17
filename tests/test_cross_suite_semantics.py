@@ -106,17 +106,18 @@ class CrossSuiteSemanticsTest(unittest.TestCase):
             "task_states", "tasks", "task_intents", "task_dependencies",
             "task_events", "intents", "research_references", "reference_intents",
             "reference_tasks", "specialist_roles", "task_checks", "evidence",
+            "learning_events", "learning_metric_snapshots", "learning_archives",
             "guidance", "guidance_references", "pull_capacity_leases",
         ):
             self.assertIn(f"CREATE TABLE IF NOT EXISTS {table}", schema)
         for table in (
-            "backlog_ideas", "bugs", "runs", "run_checkins", "learning_events",
+            "backlog_ideas", "bugs", "runs", "run_checkins",
             "principles", "tenets", "review_plans", "specialist_handoffs",
             "task_worker_demands", "gates",
         ):
             self.assertNotIn(f"CREATE TABLE IF NOT EXISTS {table}", schema)
 
-    def test_background_work_drains_review_lanes_and_queue(self):
+    def test_foreground_work_drains_review_lanes_and_queue(self):
         kanban = (DELTA / "skills/kanban/SKILL.md").read_text()
         pull_flow = (DELTA / "skills/kanban/references/pull-flow.md").read_text()
         workstream = (DELTA / "skills/autonomous-workstream/SKILL.md").read_text()
@@ -130,7 +131,7 @@ class CrossSuiteSemanticsTest(unittest.TestCase):
         self.assertIn("capacity release", kanban)
         self.assertIn("Every supervisor wake performs a queue-drain scheduling pass", workstream)
         self.assertIn("Do not launch one worker per criterion by default", workstream)
-        self.assertIn("until no unblocked pullable work remains", workstream)
+        self.assertIn("No pullable work is a wait", workstream)
         self.assertIn("walk the active board", workstream)
         self.assertIn("Ready is below its finite WIP limit", workstream)
         self.assertIn("research-capable refinement workers", workstream)
@@ -139,7 +140,7 @@ class CrossSuiteSemanticsTest(unittest.TestCase):
 
     def test_autonomous_role_topology_keeps_control_and_production_distinct(self):
         workstream = (DELTA / "skills/autonomous-workstream/SKILL.md").read_text()
-        self.assertIn("Use one long-lived supervisor", workstream)
+        self.assertIn("Use one foreground supervisor loop", workstream)
         self.assertIn("Review lane", workstream)
         self.assertIn("Implementation lane", workstream)
         self.assertIn("must not implement a task it", workstream)
@@ -153,7 +154,7 @@ class CrossSuiteSemanticsTest(unittest.TestCase):
         self.assertIn("supervisor is coordinator-only", coordination)
         self.assertIn("must not claim implementation", coordination)
         self.assertIn("acknowledge the task and lease", adapter)
-        self.assertIn("start_supervisor", adapter)
+        self.assertIn("probe_workers", adapter)
         self.assertIn("submit_worker", adapter)
         self.assertIn("live runtime concerns", adapter)
         self.assertIn("does not verify runtime worker liveness", kanban)
@@ -187,11 +188,15 @@ class CrossSuiteSemanticsTest(unittest.TestCase):
     def test_workstream_continuation_shorthand_drains_all_active_lanes(self):
         workstream = (DELTA / "skills/autonomous-workstream/SKILL.md").read_text()
         self.assertIn("continue workstream", workstream)
-        self.assertIn("or the shorter `continue`", workstream)
-        self.assertIn("research/refinement", workstream)
-        self.assertIn("implementation of pullable Ready", workstream)
-        self.assertIn("assurance/control review", workstream)
+        self.assertIn("and `continue` are", workstream)
+        self.assertIn("research-capable refinement", workstream)
+        self.assertIn("pullable Ready", workstream)
+        self.assertIn("assurance/control", workstream)
         self.assertIn("not a status-only", workstream)
+        self.assertIn("main thread", workstream)
+        self.assertNotIn("detached", workstream.lower())
+        self.assertIn("background worker sessions or jobs", workstream)
+        self.assertIn("supervisor, scheduling loop, and termination decision remain in the foreground", workstream)
         self.assertIn("active worker count", workstream)
         self.assertIn("oldest queued age", workstream)
         self.assertIn("whether the stage is hungry", workstream)
@@ -202,18 +207,32 @@ class CrossSuiteSemanticsTest(unittest.TestCase):
         workstream = (DELTA / "skills/autonomous-workstream/SKILL.md").read_text()
         kanban = (DELTA / "skills/kanban/SKILL.md").read_text()
         pull_flow = (DELTA / "skills/kanban/references/pull-flow.md").read_text()
-        self.assertIn("complete workstream", workstream)
+        self.assertIn("complete\nworkstream", workstream)
         self.assertIn("run to completion", workstream)
-        self.assertIn("completion mandate", workstream)
+        self.assertIn("completion-oriented execution", workstream)
         self.assertIn("every in-scope task", workstream)
         self.assertIn("Each iteration must produce a progress report", workstream)
         self.assertIn("must not return control to the user", workstream)
         self.assertIn("all non-terminal states", workstream)
         self.assertIn("Backlog is an active refinement queue", workstream)
         self.assertIn("must also inventory every in-scope Backlog task", workstream)
-        self.assertIn("recurrent supervisor loop", kanban)
-        self.assertIn("in-scope Backlog is drained", kanban)
+        self.assertIn("Mandatory completion-gate recheck", workstream)
+        self.assertIn("empty pullable set is therefore a wait/replenishment condition", workstream)
+        self.assertIn("zero Backlog tasks", workstream)
+        self.assertIn("fresh board read", kanban)
+        self.assertIn("recurrent loop across all non-terminal", kanban)
+        self.assertIn("zero Backlog tasks", kanban)
         self.assertIn("Backlog is never treated as an excluded source", pull_flow)
+
+    def test_scope_filter_is_exclusive_and_completion_gate_is_conjunctive(self):
+        workstream = (DELTA / "skills/autonomous-workstream/SKILL.md").read_text()
+        kanban = (DELTA / "skills/kanban/SKILL.md").read_text()
+        self.assertIn("scope is exclusive for that loop", workstream)
+        self.assertIn("defer unrelated", workstream)
+        self.assertIn("Worker inactivity is a gate condition", workstream)
+        self.assertIn("empty worker set", workstream)
+        self.assertNotIn("detached supervisor", kanban.lower())
+        self.assertNotIn("autonomous-workstream", kanban)
 
     def test_pull_flow_defines_stage_hunger_and_backpressure_reporting(self):
         pull_flow = (DELTA / "skills/kanban/references/pull-flow.md").read_text()
@@ -257,6 +276,50 @@ class CrossSuiteSemanticsTest(unittest.TestCase):
         self.assertIn("pull-flow.md", kanban)
         self.assertIn("pull-flow contract", workstream)
         self.assertIn("preparation/refinement/research and validation lanes", workstream)
+
+    def test_model_economics_contract_routes_by_capability_and_outcome_cost(self):
+        feature = (DELTA / "skills/feature-evolution/SKILL.md").read_text()
+        economics = (DELTA / "skills/feature-evolution/references/model-economics.md").read_text()
+        template = (DELTA / "skills/feature-evolution/references/tracked-plan-template.md").read_text()
+        workstream = (DELTA / "skills/autonomous-workstream/SKILL.md").read_text()
+        kanban = (DELTA / "skills/kanban/SKILL.md").read_text()
+        for text in (feature, economics, template, workstream, kanban):
+            self.assertIn("escalat", text.lower())
+        self.assertIn("cost-per-accepted-outcome", feature)
+        for text in (economics, workstream):
+            self.assertIn("cost per accepted", text)
+        self.assertIn("Capability / economics", template)
+        self.assertIn("economics rationale", kanban)
+        for tier in ("T0", "T1", "T2", "T3"):
+            self.assertIn(tier, economics)
+        for phrase in (
+            "Never downgrade below the declared required tier",
+            "failed validation",
+            "repeated rework",
+            "reviewer disagreement",
+            "independent work units",
+            "aggregation contract",
+            "cost per accepted outcome",
+        ):
+            self.assertIn(phrase, economics)
+        self.assertRegex(workstream, r"The declared tier is a\s+floor")
+        self.assertIn("Worker count and model capability are separate", workstream)
+        self.assertIn("required_capability_tier", kanban)
+
+    def test_model_economics_has_concrete_default_routes_without_maximum_model_bias(self):
+        economics = (DELTA / "skills/feature-evolution/references/model-economics.md").read_text()
+        routes = (
+            ("Mechanical inspection or validation", "T0"),
+            ("Clear implementation slice", "T1"),
+            ("Ambiguous or cross-component implementation", "T2"),
+            ("Architecture, security, migration, or high-consequence change", "T3"),
+        )
+        for task_shape, tier in routes:
+            self.assertIn(task_shape, economics)
+            self.assertIn(tier, economics)
+        self.assertIn("Do not choose a model from task size alone", economics)
+        self.assertIn("Do not add workers merely because capacity exists", economics)
+        self.assertIn("assign the maximum", (DELTA / "skills/autonomous-workstream/SKILL.md").read_text())
 
 
 if __name__ == "__main__":
