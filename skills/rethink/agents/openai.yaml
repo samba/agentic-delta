@@ -1,0 +1,4 @@
+interface:
+  display_name: "Rethink"
+  short_description: "Adversarially review recent work"
+  default_prompt: "Use $rethink to challenge the recent proposal, design, and implementation, then recommend whether to proceed or rework it."
