@@ -66,6 +66,23 @@ confidence. A useful finding identifies the affected artifact or contract, the
 evidence, the failure mode, severity, and the smallest decision that resolves
 it. State when a conclusion is an inference and what evidence would falsify it.
 
+## Reviewer capability allocation
+
+Adversarial review requires specialist judgment. Assign it to at least a `T2`
+reviewer with medium or high reasoning effort; do not route it to a mechanical
+or merely bounded worker because the review is document-shaped. Use the
+lowest-cost available model that has passed representative evaluations for
+that review class, while preserving the capability floor.
+
+Escalate the review to `T3` reasoning when it covers architecture, security,
+privacy, migration, safety, operational readiness, irreversible decisions,
+contradictory evidence, material ambiguity, or repeated rework. For a
+high-consequence review, use T2 preparation followed by an independent T3
+review or adjudication when the evidence cannot resolve disagreement. Keep
+implementation separate from review, and record the selected tier, reasoning
+effort, specialist role, escalation trigger, and verification evidence in the
+workstream or Kanban allocation record.
+
 ## Recommendation contract
 
 End the review with a decision-oriented result:
