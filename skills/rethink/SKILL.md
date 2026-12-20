@@ -83,6 +83,13 @@ implementation separate from review, and record the selected tier, reasoning
 effort, specialist role, escalation trigger, and verification evidence in the
 workstream or Kanban allocation record.
 
+When reviewing a fault diagnosis, treat the originating explanation as a
+hypothesis. Require the validator to identify predicted disconfirming facts and
+to direct bounded searches or probes for them. Lower-tier workers may gather
+that evidence, but the validator owns interpretation; distinguish `supported`
+from `validated`, and do not approve consequential remediation while material
+contradictory evidence or an unsearched falsification condition remains.
+
 ## Recommendation contract
 
 End the review with a decision-oriented result:

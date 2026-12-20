@@ -115,6 +115,19 @@ stronger worker is justified when its expected reduction in rework or defect
 escape exceeds its added cost; a cheaper worker is justified only when it has
 passed the task-class verification contract.
 
+### Diagnostic validation cascade
+
+When a worker reports a fault diagnosis, treat it as a hypothesis until a
+higher-tier validator accepts it. The originating worker should proactively
+search for contradictory facts and record supporting observations, predicted
+observations, contrary evidence, and untested falsification conditions. The
+validator may delegate bounded follow-up searches or probes to lower-tier
+workers to close those evidence gaps, but retains responsibility for
+interpretation and the validation decision. Keep the task in validation when
+material contrary evidence, an untested predicted observation, or a failed
+disconfirmation search remains; do not dispatch consequential remediation from
+an merely supported diagnosis.
+
 ## Queue-draining loop
 
 ### Foreground continuation command

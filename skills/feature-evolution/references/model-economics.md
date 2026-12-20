@@ -46,7 +46,11 @@ passed representative evaluations for the task class.
    explicitly independent work units and an aggregation contract.
 7. Use a stronger synthesizer or adjudicator when independent workers produce
    conflicting designs, findings, or evidence; agreement alone is not proof.
-8. Use deterministic tools and low-cost workers for checks that do not require
+8. When a low- or medium-tier worker proposes a fault diagnosis, let the
+   higher-tier validator delegate bounded searches for contradicting facts to
+   low-cost workers, but reserve interpretation and the validation decision for
+   the higher-tier validator.
+9. Use deterministic tools and low-cost workers for checks that do not require
    judgment. Reserve specialist reasoning for interpretation and decisions.
 
 ## Default task-shape routing
@@ -58,6 +62,7 @@ passed representative evaluations for the task class.
 | Clear implementation slice | One T1 worker plus deterministic validation |
 | Ambiguous or cross-component implementation | One T2 worker plus independent T2 review |
 | Architecture, security, migration, or high-consequence change | T2 preparation, T3 design or review, deterministic validation |
+| Candidate fault diagnosis | Low-cost evidence gathering and hypothesis formation, then a higher-tier adversarial validator with targeted contradiction searches |
 | Backlog refinement | T1 research/preparation, T2 adversarial review when risk warrants |
 | Review disagreement | Preserve both findings; use T3 adjudication only when evidence cannot resolve it |
 
@@ -82,6 +87,12 @@ economics_rationale: <why this is the least costly safe route>
 
 The plan may use a platform-specific model mapping, but the durable contract
 must remain capability-based so it survives model changes.
+
+For diagnosis work, also record whether validation is required, the originating
+tier, the minimum validator tier, the contradiction-search budget, and the
+mutation gate. A diagnosis supported by existing evidence is not validated
+until predicted disconfirming facts have been searched or explicitly marked
+unavailable.
 
 ## Outcome telemetry
 
